@@ -115,13 +115,17 @@ jobs:
           )
 
           test -f "$OUT/$TARBALL_NAME"
-          tar -tzf "$OUT/$TARBALL_NAME"
-          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/package.json'
-          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/pkg/dit.wasm'
-          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/src/wasm.ts'
-          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/src/test-pack.ts'
-          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/LICENSE'
-          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/NOTICE'
+          LISTING="$(tar -tzf "$OUT/$TARBALL_NAME")"
+          printf '%s\n' "$LISTING"
+          for entry in \
+            package/package.json \
+            package/pkg/dit.wasm \
+            package/src/wasm.ts \
+            package/src/test-pack.ts \
+            package/LICENSE \
+            package/NOTICE; do
+            grep -qx "$entry" <<< "$LISTING"
+          done
 
           (
             cd "$OUT"

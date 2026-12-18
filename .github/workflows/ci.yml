@@ -45,31 +45,32 @@ jobs:
           trap 'rm -rf "$TMP"' EXIT
 
           export DIT_AUTHOR="CI Smoke"
-          mkdir -p "$TMP/repo-a" "$TMP/remote"
-          cp "$FIXTURE_DIR/Empty Set.als" "$TMP/repo-a/Song.als"
+          mkdir -p "$TMP/Repo A Project" "$TMP/remote"
+          cp "$FIXTURE_DIR/Empty Set.als" "$TMP/Repo A Project/Song.als"
 
           (
-            cd "$TMP/repo-a"
+            cd "$TMP/Repo A Project"
             "$DIT" init
             "$DIT" remote add "$TMP/remote/song.dit"
             "$DIT" commit -m "Initial commit" "Song.als"
             "$DIT" push
           )
 
-          "$DIT" clone "$TMP/remote/song.dit" "$TMP/repo-b"
-          test -f "$TMP/repo-b/Song.als"
+          "$DIT" clone "$TMP/remote/song.dit" "$TMP/Repo B Project"
+          test -f "$TMP/Repo B Project/Song.als"
 
-          cp "$FIXTURE_DIR/Arranged Set.als" "$TMP/repo-b/Song.als"
+          cp "$FIXTURE_DIR/Arranged Set.als" "$TMP/Repo B Project/Song.als"
           (
-            cd "$TMP/repo-b"
+            cd "$TMP/Repo B Project"
             "$DIT" commit -m "Add arrangement" "Song.als"
             "$DIT" push
           )
 
           (
-            cd "$TMP/repo-a"
+            cd "$TMP/Repo A Project"
             "$DIT" pull
-            "$DIT" log "Song.als" | grep -q "Add arrangement"
+            LOG_OUT="$("$DIT" log "Song.als")"
+            grep -q "Add arrangement" <<< "$LOG_OUT"
           )
 
   wasm:
@@ -125,13 +126,17 @@ jobs:
 
           TARBALL="$(find "$TMP" -maxdepth 1 -name '*.tgz' | head -n 1)"
           test -f "$TARBALL"
-          tar -tzf "$TARBALL"
-          tar -tzf "$TARBALL" | grep -qx 'package/package.json'
-          tar -tzf "$TARBALL" | grep -qx 'package/pkg/dit.wasm'
-          tar -tzf "$TARBALL" | grep -qx 'package/src/wasm.ts'
-          tar -tzf "$TARBALL" | grep -qx 'package/src/test-pack.ts'
-          tar -tzf "$TARBALL" | grep -qx 'package/LICENSE'
-          tar -tzf "$TARBALL" | grep -qx 'package/NOTICE'
+          LISTING="$(tar -tzf "$TARBALL")"
+          printf '%s\n' "$LISTING"
+          for entry in \
+            package/package.json \
+            package/pkg/dit.wasm \
+            package/src/wasm.ts \
+            package/src/test-pack.ts \
+            package/LICENSE \
+            package/NOTICE; do
+            grep -qx "$entry" <<< "$LISTING"
+          done
 
           mkdir -p "$TMP/consumer"
           (
