@@ -1,0 +1,41 @@
+[package]
+name = "dit-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "ditd"
+path = "src/bin/ditd.rs"
+
+[dependencies]
+clap.workspace = true
+dirs.workspace = true
+dit-core = { path = "../dit-core" }
+dit-daws = { path = "../dit-daws" }
+dit-ipc = { path = "../dit-ipc" }
+getrandom.workspace = true
+notify = "9.0.0"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+core-graphics = "0.25.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+dit-core = { path = "../dit-core", features = ["test-support"] }
+dit-daw-ableton = { path = "../dit-daw-ableton" }
+tempfile.workspace = true

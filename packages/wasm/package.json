@@ -1,0 +1,33 @@
+{
+  "name": "@backshelf/dit-wasm",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "description": "WebAssembly host and object-pack helpers for dit",
+  "repository": "https://github.com/backshelf/dit",
+  "type": "module",
+  "exports": {
+    ".": "./src/wasm.ts",
+    "./wasm": "./src/wasm.ts",
+    "./test-pack": "./src/test-pack.ts"
+  },
+  "files": [
+    "src/wasm.ts",
+    "src/test-pack.ts",
+    "pkg/dit.wasm"
+  ],
+  "scripts": {
+    "build": "bun scripts/build-wasm.ts",
+    "typecheck": "bun check",
+    "lint": "bun scripts/lint.ts",
+    "test": "cargo test --manifest-path ../../Cargo.toml --workspace && bun test --timeout=30000",
+    "format": "bun --bun prettier --write \"**/*.ts\" eslint.config.js && cargo fmt --manifest-path ../../Cargo.toml --all"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/bun": "^1.4.5",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}
