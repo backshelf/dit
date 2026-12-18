@@ -15,7 +15,7 @@ const RAW = join(
   TARGET_DIR,
   "wasm32-unknown-unknown",
   "release",
-  "dit_wasm.wasm"
+  "dit_wasm.wasm",
 );
 
 /** Gzipped bytes the module may not exceed. */
@@ -33,7 +33,7 @@ const OPT_FEATURES = [
 ];
 
 await $`cargo build --manifest-path ${MANIFEST} -p dit-wasm --release --target wasm32-unknown-unknown`.cwd(
-  DIT_ROOT
+  DIT_ROOT,
 );
 await $`mkdir -p ${PKG}`;
 await $`wasm-opt -Oz ${OPT_FEATURES} ${RAW} -o ${OUT}`;
@@ -43,7 +43,7 @@ const gzipped = Bun.gzipSync(bytes).byteLength;
 const kb = (n: number) => `${(n / 1024).toFixed(1)} KB`;
 if (gzipped > SIZE_GATE_GZIP) {
   throw new Error(
-    `dit.wasm is ${kb(gzipped)} gzipped, over the ${kb(SIZE_GATE_GZIP)} gate`
+    `dit.wasm is ${kb(gzipped)} gzipped, over the ${kb(SIZE_GATE_GZIP)} gate`,
   );
 }
 console.log(`dit.wasm: ${kb(bytes.byteLength)}, ${kb(gzipped)} gzipped`);

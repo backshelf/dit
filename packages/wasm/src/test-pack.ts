@@ -57,7 +57,7 @@ export const concatBytes = (...parts: Uint8Array[]): Uint8Array<ArrayBuffer> =>
 /** The 32-byte object id of `(kind, body)`, computed by `dit.wasm`. */
 export function idOf(
   kind: ObjectKindValue,
-  body: Uint8Array
+  body: Uint8Array,
 ): Uint8Array<ArrayBuffer> {
   return dit().objectId(kind, body);
 }
@@ -65,7 +65,7 @@ export function idOf(
 /** One uncompressed pack record: `[id 32][kind u8][body length u32 LE][body]`. */
 export function packRecord(
   kind: ObjectKindValue,
-  body: Uint8Array
+  body: Uint8Array,
 ): Uint8Array<ArrayBuffer> {
   return dit().buildPack([{ kind, body }]);
 }
@@ -77,14 +77,14 @@ export function encodeTree(tree: TreeInput): Uint8Array<ArrayBuffer> {
 
 /** Encodes a `Chunked` object body via `dit.wasm`. */
 export function encodeChunked(
-  chunkHashes: readonly string[]
+  chunkHashes: readonly string[],
 ): Uint8Array<ArrayBuffer> {
   return dit().encodeChunked(chunkHashes);
 }
 
 /** A tree body of one Gap part holding a Text leaf per id (no tags, no part id). */
 export function treeBody(
-  leafIds: readonly Uint8Array[]
+  leafIds: readonly Uint8Array[],
 ): Uint8Array<ArrayBuffer> {
   return dit().encodeTree({
     parts: [
@@ -101,11 +101,11 @@ export function treeBody(
  * leaf, the side list Blob and the tree, with the ids of the tree and side.
  */
 export function buildObjects(
-  chunks: readonly Uint8Array[] | readonly string[]
+  chunks: readonly Uint8Array[] | readonly string[],
 ) {
   const instance = dit();
   const leaves = chunks.map((chunk) =>
-    typeof chunk === "string" ? enc.encode(chunk) : chunk
+    typeof chunk === "string" ? enc.encode(chunk) : chunk,
   );
   const side = enc.encode("[]");
   const leafIds = leaves.map((leaf) => instance.objectId(BLOB, leaf));
@@ -149,7 +149,7 @@ export function objectRecord(
   content: string | Uint8Array,
   kind: ObjectKindValue = ObjectKind.Blob,
   frameKind: ObjectKindValue = kind,
-  params: Record<number, number> = {}
+  params: Record<number, number> = {},
 ): PackRecord {
   const body = typeof content === "string" ? enc.encode(content) : content;
   const hash = dit().objectHash(frameKind, body);
@@ -160,7 +160,7 @@ export function objectRecord(
     frame: new Uint8Array(
       zstdCompressSync(raw, {
         params: { [constants.ZSTD_c_compressionLevel]: 3, ...params },
-      })
+      }),
     ),
   };
 }
@@ -172,7 +172,7 @@ export function objectRecord(
  */
 export function recordBytes(
   { hash, kind, frame }: PackRecord,
-  length = frame.length
+  length = frame.length,
 ): Uint8Array<ArrayBuffer> {
   if (length === frame.length) {
     return dit().buildPack([{ id: hash, kind, body: frame }]);
@@ -183,6 +183,6 @@ export function recordBytes(
 /** The wire pack of `records`, in order, encoded by `dit.wasm`. */
 export function packOf(...records: PackRecord[]): Uint8Array<ArrayBuffer> {
   return dit().buildPack(
-    records.map(({ hash, kind, frame }) => ({ id: hash, kind, body: frame }))
+    records.map(({ hash, kind, frame }) => ({ id: hash, kind, body: frame })),
   );
 }

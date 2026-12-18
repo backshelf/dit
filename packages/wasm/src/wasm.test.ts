@@ -40,7 +40,7 @@ describe("loadDit", () => {
   test("matches the crate's ABI_VERSION constant", () => {
     const source = readFileSync(
       new URL("../../../crates/dit-wasm/src/lib.rs", import.meta.url),
-      "utf8"
+      "utf8",
     );
     const match = /pub const ABI_VERSION: u32 = (\d+);/.exec(source);
     expect(Number(match?.[1])).toBe(ABI_VERSION);
@@ -54,7 +54,7 @@ describe("loadDit", () => {
     }
     const dawsLib = readFileSync(
       new URL("../../../crates/dit-daws/src/lib.rs", import.meta.url),
-      "utf8"
+      "utf8",
     );
     const vecMatch = /Registry::new\(vec!\[([^\]]*)\]\)/.exec(dawsLib);
     expect(vecMatch).not.toBeNull();
@@ -71,8 +71,8 @@ describe("Dit.parse", () => {
     const als = readFileSync(
       new URL(
         "../../../crates/dit-daw-ableton/fixtures/Contract Fixtures Project/Arranged Set.als",
-        import.meta.url
-      )
+        import.meta.url,
+      ),
     );
     const meta = loadDit().parse("ableton", Bun.gunzipSync(als));
     expect(meta.tempo).not.toBeNull();
@@ -82,7 +82,7 @@ describe("Dit.parse", () => {
 
   test("throws Malformed DitError for invalid input", () => {
     const error = catchError(() =>
-      loadDit().parse("ableton", enc.encode("not xml at all"))
+      loadDit().parse("ableton", enc.encode("not xml at all")),
     );
     expect(error).toBeInstanceOf(DitError);
     expect((error as DitError).code).toBe(DitErrorCode.Malformed);
@@ -98,16 +98,21 @@ describe("Dit.materialise", () => {
           "ableton",
           single.pack,
           single.treeId,
-          single.sideId
-        )
-      )
+          single.sideId,
+        ),
+      ),
     ).toBe(XML);
 
     const multi = buildPack([XML.slice(0, 40), XML.slice(40)]);
     expect(
       new TextDecoder().decode(
-        loadDit().materialise("ableton", multi.pack, multi.treeId, multi.sideId)
-      )
+        loadDit().materialise(
+          "ableton",
+          multi.pack,
+          multi.treeId,
+          multi.sideId,
+        ),
+      ),
     ).toBe(XML);
   });
 
@@ -115,7 +120,7 @@ describe("Dit.materialise", () => {
     const { pack, treeId, sideId } = buildPack([XML]);
     pack.set([(pack[40] ?? 0) ^ 0xff], 40);
     const error = catchError(() =>
-      loadDit().materialise("ableton", pack, treeId, sideId)
+      loadDit().materialise("ableton", pack, treeId, sideId),
     );
     expect(error).toBeInstanceOf(DitError);
     expect((error as DitError).code).toBe(DitErrorCode.Corrupt);
@@ -125,27 +130,27 @@ describe("Dit.materialise", () => {
 describe("Dit.deepDiff", () => {
   test("diffs two trees from a pack containing ONLY Trees and Text leaves with ZERO Blob leaf objects", () => {
     const gapText = enc.encode(
-      `<LiveSet><Locators><Locators><Locator Id="0"><Time Value="0" /><Name Value="Intro" /></Locator><Locator Id="1"><Time Value="64" /><Name Value="Chorus" /></Locator></Locators></Locators></LiveSet>`
+      `<LiveSet><Locators><Locators><Locator Id="0"><Time Value="0" /><Name Value="Intro" /></Locator><Locator Id="1"><Time Value="64" /><Name Value="Chorus" /></Locator></Locators></Locators></LiveSet>`,
     );
     const trackBeforeHead = enc.encode(
-      `<MidiTrack Id="1"><DeviceChain><Mixer><Speaker><Manual Value="true" /></Speaker><Volume><Manual Value="1.0" /></Volume><Pan><Manual Value="0.0" /></Pan><Sends><TrackSendHolder Id="0"><Send><Manual Value="0.0" /></Send></TrackSendHolder></Sends></Mixer><Devices><GlueCompressor Id="1"><On><Manual Value="true" /></On><Threshold><Manual Value="-10" /></Threshold></GlueCompressor><PluginDevice Id="2"><PluginDesc><Vst3PluginInfo Id="0"><Name Value="Serum 2" /><Preset><Vst3Preset Id=""><ProcessorState>`
+      `<MidiTrack Id="1"><DeviceChain><Mixer><Speaker><Manual Value="true" /></Speaker><Volume><Manual Value="1.0" /></Volume><Pan><Manual Value="0.0" /></Pan><Sends><TrackSendHolder Id="0"><Send><Manual Value="0.0" /></Send></TrackSendHolder></Sends></Mixer><Devices><GlueCompressor Id="1"><On><Manual Value="true" /></On><Threshold><Manual Value="-10" /></Threshold></GlueCompressor><PluginDevice Id="2"><PluginDesc><Vst3PluginInfo Id="0"><Name Value="Serum 2" /><Preset><Vst3Preset Id=""><ProcessorState>`,
     );
     const trackBeforeTail = enc.encode(
-      `</ProcessorState></Vst3Preset></Preset></Vst3PluginInfo></PluginDesc></PluginDevice></Devices><MainSequencer><ClipSlotList><ClipSlot Id="0"><Value><MidiClip Id="1"><Name Value="Chorus Chords" /><CurrentStart Value="64" /><CurrentEnd Value="80" /><Notes><KeyTracks><KeyTrack Id="0"><Notes><MidiNoteEvent Time="0" Duration="1" Velocity="100" /></Notes><MidiKey Value="60" /></KeyTrack></KeyTracks></Notes></MidiClip></Value></ClipSlot></ClipSlotList></MainSequencer></DeviceChain></MidiTrack>`
+      `</ProcessorState></Vst3Preset></Preset></Vst3PluginInfo></PluginDesc></PluginDevice></Devices><MainSequencer><ClipSlotList><ClipSlot Id="0"><Value><MidiClip Id="1"><Name Value="Chorus Chords" /><CurrentStart Value="64" /><CurrentEnd Value="80" /><Notes><KeyTracks><KeyTrack Id="0"><Notes><MidiNoteEvent Time="0" Duration="1" Velocity="100" /></Notes><MidiKey Value="60" /></KeyTrack></KeyTracks></Notes></MidiClip></Value></ClipSlot></ClipSlotList></MainSequencer></DeviceChain></MidiTrack>`,
     );
 
     const trackAfterHead = enc.encode(
-      `<MidiTrack Id="1"><DeviceChain><Mixer><Speaker><Manual Value="false" /></Speaker><Volume><Manual Value="0.501187" /></Volume><Pan><Manual Value="0.5" /></Pan><Sends><TrackSendHolder Id="0"><Send><Manual Value="0.4" /></Send></TrackSendHolder></Sends></Mixer><Devices><GlueCompressor Id="1"><On><Manual Value="false" /></On><Threshold><Manual Value="-18" /></Threshold></GlueCompressor><PluginDevice Id="2"><PluginDesc><Vst3PluginInfo Id="0"><Name Value="Serum 2" /><Preset><Vst3Preset Id=""><ProcessorState>`
+      `<MidiTrack Id="1"><DeviceChain><Mixer><Speaker><Manual Value="false" /></Speaker><Volume><Manual Value="0.501187" /></Volume><Pan><Manual Value="0.5" /></Pan><Sends><TrackSendHolder Id="0"><Send><Manual Value="0.4" /></Send></TrackSendHolder></Sends></Mixer><Devices><GlueCompressor Id="1"><On><Manual Value="false" /></On><Threshold><Manual Value="-18" /></Threshold></GlueCompressor><PluginDevice Id="2"><PluginDesc><Vst3PluginInfo Id="0"><Name Value="Serum 2" /><Preset><Vst3Preset Id=""><ProcessorState>`,
     );
     const trackAfterTail = enc.encode(
-      `</ProcessorState></Vst3Preset></Preset></Vst3PluginInfo></PluginDesc></PluginDevice></Devices><MainSequencer><ClipSlotList><ClipSlot Id="0"><Value><MidiClip Id="1"><Name Value="Chorus Chords" /><CurrentStart Value="64" /><CurrentEnd Value="80" /><Notes><KeyTracks><KeyTrack Id="0"><Notes><MidiNoteEvent Time="0" Duration="2" Velocity="100" /></Notes><MidiKey Value="60" /></KeyTrack><KeyTrack Id="1"><Notes><MidiNoteEvent Time="0" Duration="2" Velocity="100" /></Notes><MidiKey Value="64" /></KeyTrack><KeyTrack Id="2"><Notes><MidiNoteEvent Time="0" Duration="2" Velocity="100" /></Notes><MidiKey Value="67" /></KeyTrack></KeyTracks></Notes></MidiClip></Value></ClipSlot></ClipSlotList></MainSequencer></DeviceChain></MidiTrack>`
+      `</ProcessorState></Vst3Preset></Preset></Vst3PluginInfo></PluginDesc></PluginDevice></Devices><MainSequencer><ClipSlotList><ClipSlot Id="0"><Value><MidiClip Id="1"><Name Value="Chorus Chords" /><CurrentStart Value="64" /><CurrentEnd Value="80" /><Notes><KeyTracks><KeyTrack Id="0"><Notes><MidiNoteEvent Time="0" Duration="2" Velocity="100" /></Notes><MidiKey Value="60" /></KeyTrack><KeyTrack Id="1"><Notes><MidiNoteEvent Time="0" Duration="2" Velocity="100" /></Notes><MidiKey Value="64" /></KeyTrack><KeyTrack Id="2"><Notes><MidiNoteEvent Time="0" Duration="2" Velocity="100" /></Notes><MidiKey Value="67" /></KeyTrack></KeyTracks></Notes></MidiClip></Value></ClipSlot></ClipSlotList></MainSequencer></DeviceChain></MidiTrack>`,
     );
 
     const masterBefore = enc.encode(
-      `<MainTrack><DeviceChain><Devices><Eq8 Id="1"><On><Manual Value="true" /></On></Eq8></Devices></DeviceChain></MainTrack>`
+      `<MainTrack><DeviceChain><Devices><Eq8 Id="1"><On><Manual Value="true" /></On></Eq8></Devices></DeviceChain></MainTrack>`,
     );
     const masterAfter = enc.encode(
-      `<MainTrack><DeviceChain><Devices><Limiter Id="2"><On><Manual Value="true" /></On></Limiter></Devices></DeviceChain></MainTrack>`
+      `<MainTrack><DeviceChain><Devices><Limiter Id="2"><On><Manual Value="true" /></On></Limiter></Devices></DeviceChain></MainTrack>`,
     );
 
     // These Blob leaf object ids are referenced by the trees, but their bodies are
@@ -154,11 +159,11 @@ describe("Dit.deepDiff", () => {
     const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
     const omittedBlobBeforeId = dit.objectHash(
       BLOB,
-      enc.encode("opaque-plugin-state-v1")
+      enc.encode("opaque-plugin-state-v1"),
     );
     const omittedBlobAfterId = dit.objectHash(
       BLOB,
-      enc.encode("opaque-plugin-state-v2")
+      enc.encode("opaque-plugin-state-v2"),
     );
 
     const fromTreeBody = encodeTree({
@@ -357,7 +362,7 @@ describe("Dit.deepDiff", () => {
       "ableton",
       pack,
       fromTreeId,
-      toTreeId
+      toTreeId,
     );
     expect(noMetaDiff.tracks[0]?.name).toBe("MidiTrack 1");
     expect(noMetaDiff.samplesReplaced).toEqual([]);
@@ -366,7 +371,7 @@ describe("Dit.deepDiff", () => {
   test("throws Corrupt DitError when a referenced tree is missing and RangeError for invalid ids", () => {
     const missingId = idOf(TREE, enc.encode("missing"));
     const error = catchError(() =>
-      loadDit().deepDiff("ableton", new Uint8Array(0), missingId, missingId)
+      loadDit().deepDiff("ableton", new Uint8Array(0), missingId, missingId),
     );
     expect(error).toBeInstanceOf(DitError);
     expect((error as DitError).code).toBe(DitErrorCode.Corrupt);
@@ -376,8 +381,8 @@ describe("Dit.deepDiff", () => {
         "ableton",
         new Uint8Array(0),
         new Uint8Array(4),
-        missingId
-      )
+        missingId,
+      ),
     ).toThrow(RangeError);
   });
 });
@@ -431,7 +436,7 @@ describe("Dit format codecs", () => {
     const recB = objectRecord("second", ObjectKind.Commit);
     const wire = packOf(recA, recB);
     expect(wire.byteLength).toBe(
-      recordBytes(recA).byteLength + recordBytes(recB).byteLength
+      recordBytes(recA).byteLength + recordBytes(recB).byteLength,
     );
     expect(dit.decodePackHeader(wire.subarray(0, PACK_HEADER_BYTES))).toEqual({
       hash: recA.hash,
@@ -486,8 +491,8 @@ describe("Dit format codecs", () => {
             object: h1,
             size: 2,
           },
-        ]
-      )
+        ],
+      ),
     ).toEqual(["snare.wav", "kick.wav"]);
 
     expect(dit.replacedSamples([], [])).toEqual([]);

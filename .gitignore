@@ -1,3 +1,8 @@
 target/
+node_modules/
 packages/wasm/pkg/
 packages/wasm/node_modules/
+packages/wasm/*.tgz
+packages/wasm/LICENSE
+packages/wasm/NOTICE
+.DS_Store

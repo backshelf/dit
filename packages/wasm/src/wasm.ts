@@ -226,7 +226,7 @@ interface DitExports {
     pack: number,
     len: number,
     tree: number,
-    side: number
+    side: number,
   ): number;
   dit_deep_diff(
     daw: number,
@@ -239,7 +239,7 @@ interface DitExports {
     toMeta: number,
     toMetaLen: number,
     samplesReplaced: number,
-    samplesReplacedLen: number
+    samplesReplacedLen: number,
   ): number;
   dit_object_id(kind: number, body: number, len: number): number;
   dit_pack_new(): number;
@@ -248,7 +248,7 @@ interface DitExports {
     id: number,
     kind: number,
     payload: number,
-    payloadLen: number
+    payloadLen: number,
   ): number;
   dit_pack_finish(builder: number): number;
   dit_pack_free(builder: number): number;
@@ -262,7 +262,7 @@ interface DitExports {
     earlier: number,
     earlierLen: number,
     later: number,
-    laterLen: number
+    laterLen: number,
   ): number;
   dit_result_ptr(handle: number): number;
   dit_result_len(handle: number): number;
@@ -279,7 +279,7 @@ function toObjectIdBytes(id: Uint8Array | string): Uint8Array {
   if (typeof id === "string") {
     if (!HEX_ID_RE.test(id)) {
       throw new RangeError(
-        `object id hex must be 64 hex chars, got ${id.length}`
+        `object id hex must be 64 hex chars, got ${id.length}`,
       );
     }
     return new Uint8Array(Buffer.from(id, "hex"));
@@ -310,7 +310,7 @@ export class Dit {
     const version = exports.dit_abi_version() >>> 0;
     if (version !== ABI_VERSION) {
       throw new Error(
-        `dit.wasm speaks ABI ${version}, this loader speaks ${ABI_VERSION}`
+        `dit.wasm speaks ABI ${version}, this loader speaks ${ABI_VERSION}`,
       );
     }
     this.exports = exports;
@@ -322,7 +322,7 @@ export class Dit {
     if (cached !== undefined) return cached;
     const encoded = textEncoder.encode(daw);
     const index = this.withBytes(encoded, (ptr) =>
-      this.exports.dit_daw_index(ptr, encoded.byteLength)
+      this.exports.dit_daw_index(ptr, encoded.byteLength),
     );
     if (index < 0) {
       throw new DitError(this.exports.dit_last_error(), `dawIndex(${daw})`);
@@ -335,7 +335,7 @@ export class Dit {
   parse(daw: Daw, xml: Uint8Array): SetMeta {
     const index = this.dawIndex(daw);
     const bytes = this.withBytes(xml, (ptr) =>
-      this.result(this.exports.dit_parse(index, ptr, xml.byteLength), "parse")
+      this.result(this.exports.dit_parse(index, ptr, xml.byteLength), "parse"),
     );
     return JSON.parse(textDecoder.decode(bytes)) as SetMeta;
   }
@@ -349,7 +349,7 @@ export class Dit {
     daw: Daw,
     pack: Uint8Array,
     treeId: Uint8Array,
-    sideId: Uint8Array
+    sideId: Uint8Array,
   ): Uint8Array {
     const index = this.dawIndex(daw);
     if (treeId.byteLength !== ID_LEN || sideId.byteLength !== ID_LEN) {
@@ -364,12 +364,12 @@ export class Dit {
               packPtr,
               pack.byteLength,
               treePtr,
-              sidePtr
+              sidePtr,
             ),
-            "materialise"
-          )
-        )
-      )
+            "materialise",
+          ),
+        ),
+      ),
     );
   }
 
@@ -384,7 +384,7 @@ export class Dit {
     pack: Uint8Array,
     fromTreeId: Uint8Array,
     toTreeId: Uint8Array,
-    options?: DeepDiffOptions
+    options?: DeepDiffOptions,
   ): DeepDiff {
     const index = this.dawIndex(daw);
     if (fromTreeId.byteLength !== ID_LEN || toTreeId.byteLength !== ID_LEN) {
@@ -419,15 +419,15 @@ export class Dit {
                     toMetaPtr,
                     toMetaBytes.byteLength,
                     samplesPtr,
-                    samplesBytes.byteLength
+                    samplesBytes.byteLength,
                   ),
-                  "deepDiff"
-                )
-              )
-            )
-          )
-        )
-      )
+                  "deepDiff",
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
     return JSON.parse(textDecoder.decode(bytes)) as DeepDiff;
   }
@@ -437,8 +437,8 @@ export class Dit {
     return this.withBytes(body, (ptr) =>
       this.result(
         this.exports.dit_object_id(kind, ptr, body.byteLength),
-        "objectId"
-      )
+        "objectId",
+      ),
     );
   }
 
@@ -467,9 +467,9 @@ export class Dit {
               idPtr,
               record.kind,
               bodyPtr,
-              record.body.byteLength
-            )
-          )
+              record.body.byteLength,
+            ),
+          ),
         );
         if (ok === 0) {
           throw new DitError(this.exports.dit_last_error(), "buildPack");
@@ -491,7 +491,7 @@ export class Dit {
   packRecordHeader(
     id: Uint8Array | string,
     kind: ObjectKindValue,
-    payloadLength: number
+    payloadLength: number,
   ): Uint8Array<ArrayBuffer> {
     if (
       !Number.isInteger(payloadLength) ||
@@ -499,15 +499,15 @@ export class Dit {
       payloadLength > 0xffff_ffff
     ) {
       throw new RangeError(
-        `pack record payload length must be a u32, got ${payloadLength}`
+        `pack record payload length must be a u32, got ${payloadLength}`,
       );
     }
     const idBytes = toObjectIdBytes(id);
     return this.withBytes(idBytes, (idPtr) =>
       this.result(
         this.exports.dit_pack_record_header(idPtr, kind, payloadLength),
-        "packRecordHeader"
-      )
+        "packRecordHeader",
+      ),
     );
   }
 
@@ -516,8 +516,8 @@ export class Dit {
     const bytes = this.withBytes(header, (ptr) =>
       this.result(
         this.exports.dit_decode_pack_header(ptr, header.byteLength),
-        "decodePackHeader"
-      )
+        "decodePackHeader",
+      ),
     );
     return JSON.parse(textDecoder.decode(bytes)) as DecodedPackHeader;
   }
@@ -528,8 +528,8 @@ export class Dit {
     return this.withBytes(specBytes, (ptr) =>
       this.result(
         this.exports.dit_encode_tree(ptr, specBytes.byteLength),
-        "encodeTree"
-      )
+        "encodeTree",
+      ),
     );
   }
 
@@ -541,8 +541,8 @@ export class Dit {
     const bytes = this.withBytes(body, (ptr) =>
       this.result(
         this.exports.dit_decode_tree_text_leaves(ptr, body.byteLength),
-        "decodeTreeTextLeaves"
-      )
+        "decodeTreeTextLeaves",
+      ),
     );
     return JSON.parse(textDecoder.decode(bytes)) as string[];
   }
@@ -553,8 +553,8 @@ export class Dit {
     return this.withBytes(idsBytes, (ptr) =>
       this.result(
         this.exports.dit_encode_chunked(ptr, idsBytes.byteLength),
-        "encodeChunked"
-      )
+        "encodeChunked",
+      ),
     );
   }
 
@@ -563,8 +563,8 @@ export class Dit {
     const bytes = this.withBytes(body, (ptr) =>
       this.result(
         this.exports.dit_decode_chunked(ptr, body.byteLength),
-        "decodeChunked"
-      )
+        "decodeChunked",
+      ),
     );
     return JSON.parse(textDecoder.decode(bytes)) as string[];
   }
@@ -575,7 +575,7 @@ export class Dit {
    */
   replacedSamples(
     earlier?: readonly SampleRef[] | null,
-    later?: readonly SampleRef[] | null
+    later?: readonly SampleRef[] | null,
   ): string[] {
     const earlierBytes =
       earlier && earlier.length > 0
@@ -592,11 +592,11 @@ export class Dit {
             earlierPtr,
             earlierBytes.byteLength,
             laterPtr,
-            laterBytes.byteLength
+            laterBytes.byteLength,
           ),
-          "replacedSamples"
-        )
-      )
+          "replacedSamples",
+        ),
+      ),
     );
     return JSON.parse(textDecoder.decode(bytes)) as string[];
   }
@@ -610,7 +610,7 @@ export class Dit {
     }
     try {
       new Uint8Array(this.exports.memory.buffer, ptr, data.byteLength).set(
-        data
+        data,
       );
       return fn(ptr);
     } finally {
@@ -650,7 +650,7 @@ export function compileDit(): WebAssembly.Module {
     bytes = readFileSync(ditWasmUrl);
   } catch {
     throw new Error(
-      `dit.wasm not found at ${ditWasmUrl.pathname}: run \`bun run build\` in @backshelf/dit-wasm`
+      `dit.wasm not found at ${ditWasmUrl.pathname}: run \`bun run build\` in @backshelf/dit-wasm`,
     );
   }
   compiled = new WebAssembly.Module(bytes);

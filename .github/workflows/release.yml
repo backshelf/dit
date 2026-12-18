@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing v* tag to publish (defaults to current ref)"
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify tag and manifest versions
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::tag must start with vX.Y.Z, got '$TAG'"; exit 1 ;;
+          esac
+          VERSION="${TAG#v}"
+          CARGO_VERSION="$(awk '/^\[workspace\.package\]/{in_sec=1; next} /^\[/{in_sec=0} in_sec && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)"
+          WASM_VERSION="$(jq -r '.version' packages/wasm/package.json)"
+          if [ "$CARGO_VERSION" != "$VERSION" ]; then
+            echo "::error::Cargo.toml version ($CARGO_VERSION) does not match tag ($VERSION)"
+            exit 1
+          fi
+          if [ "$WASM_VERSION" != "$VERSION" ]; then
+            echo "::error::packages/wasm/package.json version ($WASM_VERSION) does not match tag ($VERSION)"
+            exit 1
+          fi
+          PRERELEASE="false"
+          case "$VERSION" in
+            *-*) PRERELEASE="true" ;;
+          esac
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Build tarball and publish GitHub release
+    needs: [verify, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.verify.outputs.tag }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/wasm/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.97.1"
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install wasm-opt
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-x86_64-linux.tar.gz \
+            | sudo tar -xz -C /opt
+          echo /opt/binaryen-version_116/bin >> "$GITHUB_PATH"
+      - name: Install dependencies and build dit.wasm
+        working-directory: packages/wasm
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Pack deterministic tarball and checksums
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/release"
+          mkdir -p "$OUT"
+          TARBALL_NAME="dit-wasm-${VERSION}.tgz"
+
+          (
+            cd packages/wasm
+            bun pm pack --filename "$OUT/$TARBALL_NAME"
+          )
+
+          test -f "$OUT/$TARBALL_NAME"
+          tar -tzf "$OUT/$TARBALL_NAME"
+          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/package.json'
+          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/pkg/dit.wasm'
+          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/src/wasm.ts'
+          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/src/test-pack.ts'
+          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/LICENSE'
+          tar -tzf "$OUT/$TARBALL_NAME" | grep -qx 'package/NOTICE'
+
+          (
+            cd "$OUT"
+            sha256sum "$TARBALL_NAME" > SHA256SUMS
+            cat SHA256SUMS
+          )
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/release"
+          TARBALL_NAME="dit-wasm-${VERSION}.tgz"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$OUT/$TARBALL_NAME" "$OUT/SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            flags=(--generate-notes --verify-tag --title "dit $TAG")
+            if [ "$PRERELEASE" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" "$OUT/$TARBALL_NAME" "$OUT/SHA256SUMS" "${flags[@]}" --repo "$GITHUB_REPOSITORY"
+          fi

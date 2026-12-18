@@ -71,12 +71,25 @@ Verify a hub implementation against the protocol with `dit-conformance`:
 dit-conformance https://hub.example.com --token-file /path/to/token.txt
 ```
 
+### HTTPS
+
+Remote hubs over the network must use `https://`. `dit` verifies TLS certificates against the operating system trust store (`rustls` + platform verifier). Self-hosted hubs on a private CA should install their root CA into the OS trust store; plain `http://` is permitted only for loopback addresses (`127.0.0.1`, `[::1]`, `localhost`) during local development.
+
+### Install `@backshelf/dit-wasm`
+
+Each tagged release attaches a prebuilt tarball (`dit-wasm-<version>.tgz`) containing `pkg/dit.wasm`, `src/wasm.ts`, and `src/test-pack.ts`:
+
+```bash
+bun add https://github.com/backshelf/dit/releases/download/v0.1.0/dit-wasm-0.1.0.tgz
+```
+
 ### Build and test `@backshelf/dit-wasm`
 
 Requires `wasm-opt` (Binaryen 116+) and Bun:
 
 ```bash
 cd packages/wasm
+bun install
 bun run build
 bun test
 ```

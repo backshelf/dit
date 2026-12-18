@@ -313,7 +313,7 @@ The HTTP hub protocol connects `dit` clients to a remote server over `http://` o
 | `Authorization` | All authenticated endpoints | `Bearer <token>`. Missing, invalid, or revoked tokens answer `401`. |
 | `X-Dit-Protocol-Version` | Recommended (`"1"`) | Echoed on every `/api/dit/v1/*` response; unsupported values answer `426` (`code: "unsupported_protocol_version"`). |
 | `X-Device-Name` | Recommended | Printable ASCII machine name (typographic punctuation normalized to ASCII). Stored on sessions at sign-in. |
-| `X-Machine-Id` | Required by Projammr push routes (`saves`, `commits`, `segments`) | 16–64 chars (`^[A-Za-z0-9_-]{16,64}$`). See Section 4.3. |
+| `X-Machine-Id` | Optional (hubs that track machines may require it on `saves`, `commits`, `segments`) | 16–64 chars (`^[A-Za-z0-9_-]{16,64}$`). See Section 4.3. |
 | `Content-Type` | Requests with bodies | `application/json` for JSON endpoints; `application/octet-stream` for pack uploads (`POST /api/dit/v1/repos/:id/objects`). |
 | `Content-Length` | Required on pack uploads | Missing or chunked (`Transfer-Encoding`) pack uploads are rejected with `411 length_required`. |
 
@@ -328,7 +328,7 @@ The HTTP hub protocol connects `dit` clients to a remote server over `http://` o
 
 ### 4.2 Endpoint Map (`/api/dit/v1`)
 
-Generic dit hub protocol endpoints are mounted at `/api/dit/v1/*`, while auth (`/api/auth/*`) and Projammr-specific binding/product endpoints remain under `/api/*`:
+Generic dit hub protocol endpoints are mounted at `/api/dit/v1/*`, alongside RFC 8628 device-grant auth endpoints under `/api/auth/*`:
 
 | Operation | Canonical Path | Scope |
 | --- | --- | --- |
@@ -339,7 +339,7 @@ Generic dit hub protocol endpoints are mounted at `/api/dit/v1/*`, while auth (`
 | Hub limits / capabilities | `GET /api/dit/v1/limits` | Generic |
 | Get repo + sets + branches | `GET /api/dit/v1/repos/:id` | Generic |
 | Update repo settings (`pushSamples`) | `PATCH /api/dit/v1/repos/:id` | Generic |
-| Adopt / register set in repo | `POST /api/dit/v1/repos/:id/sets` | Generic (Projammr adds optional `sessionId`/`trackId`) |
+| Adopt / register set in repo | `POST /api/dit/v1/repos/:id/sets` | Generic |
 | Rename set | `POST /api/dit/v1/repos/:id/sets/:setId/rename` | Generic |
 | Negotiate missing objects | `POST /api/dit/v1/repos/:id/objects/missing` | Generic |
 | Upload object pack | `POST /api/dit/v1/repos/:id/objects` | Generic |
@@ -352,9 +352,6 @@ Generic dit hub protocol endpoints are mounted at `/api/dit/v1/*`, while auth (`
 | Rename branch | `PATCH /api/dit/v1/repos/:id/sets/:setId/branches/:branch` | Generic |
 | Delete branch | `DELETE /api/dit/v1/repos/:id/sets/:setId/branches/:branch` | Generic |
 | Commit lookup (for restore) | `GET /api/dit/v1/commits/:id` | Generic |
-| List projects / create repo in project / storage check | `GET /api/me/projects`, `POST /api/projects/:id/repos`, `POST /api/projects/:id/repos/storage-check` | Projammr binding |
-| Machine heartbeat & presence | `PUT /api/machines/:id`, `DELETE /api/machines/:id` | Projammr-only |
-| Media upload limits, renders, covers, archives, set downloads, deep diffs | `/api/uploads/limits`, `/api/sessions/:id/{renders,diff,deep-diff}`, `/api/commits/:id/{set,archive}`, `/api/repos/:id/archive` | Projammr-only |
 
 ### 4.3 Authentication and Machine Identity
 
@@ -373,14 +370,9 @@ Generic dit hub protocol endpoints are mounted at `/api/dit/v1/*`, while auth (`
    - Request JSON: `{}`
    - Response `200` (a `401` is treated as already signed out).
 
-#### Machine Registration (Projammr Hub)
+#### Machine Identity (Optional Hub Extension)
 
-On Projammr, `POST /api/dit/v1/repos/:id/{saves,commits,segments}` inspects `X-Machine-Id`:
-
-- Missing, malformed, or unknown ID: `409` with `code: "machine_not_registered"`. Clients respond by registering once via `PUT /api/machines/:id` with `{ "name": string, "platform": "macOS"|"Windows"|"Linux", "appVersion": string, "openSessionId": null, "repoIds": [] }` (200) and retrying the request once.
-- Machine owned by another user: `403`.
-- Machine previously removed by the user: `401` (client treats as signed out / re-generates machine ID on login).
-- Machine name collision on the same account during `PUT /api/machines/:id`: `409` with `code: "machine_name_taken"`.
+Hubs that attribute pushes to individual machines MAY inspect `X-Machine-Id` on `POST /api/dit/v1/repos/:id/{saves,commits,segments}` and reject unregistered IDs with `409` (`code: "machine_not_registered"`), unauthorized ownership with `403`, or revoked machines with `401`.
 
 Generic hubs that do not track machines ignore `X-Machine-Id` and never return `machine_not_registered`.
 
@@ -460,8 +452,7 @@ Readable by any project member (including `viewer`).
 
 - **Get repo** — `GET /api/dit/v1/repos/:id`: returns repo metadata, `protocolVersion: 1`, `pushSamples` (effective boolean), `pushSamplesForced` (instance lock), and `sets[]`: each `{ ditSetId, sessionId, sessionName, relativePath, currentBranch, branches: [{ name, headCommitHash, saveHash, tip: { commitId, message, committedAt } | null }] }`.
 - **Toggle samples** — `PATCH /api/dit/v1/repos/:id` with `{ "pushSamples": boolean }`: returns the updated repo (including `protocolVersion: 1`). Refuses turning off with `409` when `pushSamplesForced` is `true`; viewers get `403`.
-- **Create or get repo** (Projammr) — `POST /api/projects/:projectId/repos` with `{ "name": string, "localPath"?: string }`: `201` if created, `200` if a repo with that name already existed in the project.
-- **Adopt set** — `POST /api/dit/v1/repos/:id/sets` with `{ "ditSetId": string, "fileName": string, "sessionId"?: number, "trackId"?: number, "localPath"?: string, "localFilepath"?: string, "quiet"?: boolean }`: returns `{ "ditSetId": string, "sessionId": number }` (`201` created, `200` already adopted / linked; `409` if `sessionId` is already held by another repo; `400` if both `sessionId` and `trackId` are supplied).
+- **Adopt set** — `POST /api/dit/v1/repos/:id/sets` with `{ "ditSetId": string, "fileName": string, "localPath"?: string, "localFilepath"?: string, "quiet"?: boolean }`: returns `{ "ditSetId": string, "sessionId": number }` (`201` created, `200` already adopted / linked). Hubs MAY accept additional optional binding fields.
 - **Rename set** — `POST /api/dit/v1/repos/:id/sets/:setId/rename` with `{ "newFileName": string, "localFilepath"?: string }`: returns `{ "sessionId": number, "ditSetId": string, "name": string, "localFilepath": string | null }`.
 
 #### Push Saves (Metadata) — `POST /api/dit/v1/repos/:id/saves`

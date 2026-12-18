@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "dit-cli"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "dirs",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "dit-conformance"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "dit-core",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "dit-core"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "dirs",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "dit-daemon"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "core-foundation",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "dit-daw-ableton"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "dit-core",
  "hex",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "dit-daws"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "dit-core",
  "dit-daw-ableton",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "dit-ipc"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "dirs",
  "serde",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "dit-wasm"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "dit-core",
  "dit-daw-ableton",
