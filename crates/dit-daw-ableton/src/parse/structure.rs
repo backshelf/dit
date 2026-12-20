@@ -8,6 +8,10 @@
 
 use std::collections::BTreeMap;
 
+use als::schema::{
+    PLUGIN_HOST_TAGS as PLUGIN_HOSTS, RACK_TAGS as RACKS, device_class_display_name,
+    parse_live_major,
+};
 use dit_core::{ClipCounts, PluginInfo, SetMeta, SetStructure, StructureTrack, TrackKind};
 
 use super::devices::display_name;
@@ -28,26 +32,11 @@ const TRACK: [&str; 4] = [
     "AudioTrack|MidiTrack|ReturnTrack|GroupTrack",
 ];
 
-/// A third-party plugin's element says nothing about which plugin it is; the
-/// name lives in an info block a few levels down.
-const PLUGIN_HOSTS: [&str; 3] = ["PluginDevice", "AuPluginDevice", "VstPluginDevice"];
-
 /// Each info block names the plugin format it belongs to.
 const PLUGIN_INFO_HOSTS: [(&str, &str); 3] = [
     ("Vst3PluginInfo", "vst3"),
     ("VstPluginInfo", "vst"),
     ("AuPluginInfo", "au"),
-];
-
-/// A rack holds its own `Devices` chains, one per branch. The rack is listed
-/// as a single device and its branches are not descended into: a drum rack
-/// alone can hold a hundred Simplers, which would swamp both the diff and the
-/// inventory.
-const RACKS: [&str; 4] = [
-    "InstrumentGroupDevice",
-    "AudioEffectGroupDevice",
-    "MidiEffectGroupDevice",
-    "DrumGroupDevice",
 ];
 
 #[derive(Default)]
@@ -339,16 +328,8 @@ impl Current {
     }
 }
 
-/// The name a saved set writes for a device with XML/Live `class_name` and
-/// script-reported `name`: third-party plugin hosts keep the plugin's own
-/// name, while built-in devices, racks and M4L devices use `display_name` so
-/// live tracks from the script match saved `.als` structure.
 pub(crate) fn device_display_name(class_name: &str, name: &str) -> String {
-    if class_name.is_empty() || PLUGIN_HOSTS.contains(&class_name) {
-        name.to_string()
-    } else {
-        display_name(class_name)
-    }
+    device_class_display_name(class_name, name)
 }
 
 fn plugin_info_host(element: &str) -> Option<&'static str> {
@@ -367,20 +348,9 @@ fn whole_number(text: &str) -> Option<i64> {
 /// `Creator` ("Ableton Live 12.3"), else the leading number of its
 /// `MinorVersion` ("12.0_12049").
 fn live_major(root: &Tag) -> Option<u32> {
-    let creator = root
-        .attr("Creator")
-        .and_then(|creator| leading_number(creator.strip_prefix("Ableton Live ")?));
-    creator.or_else(|| {
-        let minor = root.attr("MinorVersion")?;
-        minor.split_once('.')?.0.parse().ok()
-    })
-}
-
-fn leading_number(text: &str) -> Option<u32> {
-    let end = text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len());
-    text[..end].parse().ok()
+    let creator = root.attr("Creator");
+    let minor = root.attr("MinorVersion");
+    parse_live_major(creator.as_deref(), minor.as_deref())
 }
 
 #[cfg(test)]

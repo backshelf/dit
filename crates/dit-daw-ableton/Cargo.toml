@@ -8,14 +8,14 @@ publish = false
 [features]
 default = ["gzip", "zstd"]
 # Reading and writing the gzip wrapper through zlib: C code the wasm build leaves out.
-gzip = ["dep:libz-sys"]
+gzip = ["als/gzip"]
 # Decompressing zstd plugin state frames during diff-time normalization: C code the wasm build leaves out.
 zstd = ["dep:zstd"]
 
 [dependencies]
+als = { path = "../als", default-features = false }
 dit-core = { path = "../dit-core", default-features = false }
 hex.workspace = true
-libz-sys = { workspace = true, optional = true }
 quick-xml.workspace = true
 regex.workspace = true
 serde_json.workspace = true

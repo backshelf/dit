@@ -1,0 +1,21 @@
+[package]
+name = "als"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Streaming gzip + XML parser and typed IR for Ableton Live Set (.als) files."
+
+[features]
+default = ["gzip"]
+# Reading and writing the gzip wrapper through zlib: C code wasm builds can leave out.
+gzip = ["dep:libz-sys"]
+# Optional serde serialization/deserialization of the typed IR and coverage report.
+serde = ["dep:serde"]
+
+[dependencies]
+hex.workspace = true
+libz-sys = { workspace = true, optional = true }
+quick-xml.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true

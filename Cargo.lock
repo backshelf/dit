@@ -23,6 +23,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "als"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libz-sys",
+ "quick-xml",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -712,9 +723,9 @@ dependencies = [
 name = "dit-daw-ableton"
 version = "0.1.0"
 dependencies = [
+ "als",
  "dit-core",
  "hex",
- "libz-sys",
  "quick-xml",
  "regex",
  "serde_json",

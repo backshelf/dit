@@ -10,6 +10,7 @@ repository = "https://github.com/backshelf/dit"
 homepage = "https://github.com/backshelf/dit"
 
 [workspace.dependencies]
+als = { path = "crates/als" }
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 clap = { version = "4.6.7", features = ["derive"] }
 dirs = "7.0.0"

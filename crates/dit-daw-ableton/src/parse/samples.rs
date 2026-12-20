@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use als::ir::AlsSampleKind;
+use als::parser::media::FileRefBuilder;
 use dit_core::{SampleKind, SampleRef as Reference, SetMeta};
 
 use super::{Path, Tag, Visitor};
@@ -9,23 +11,11 @@ use super::{Path, Tag, Visitor};
 /// How many distinct sample paths a set's meta carries.
 const MAX_SAMPLE_PATHS: usize = 500;
 
-/// What one `<SampleRef>` says about its file.
-#[derive(Default)]
-struct SampleRef {
-    path: Option<String>,
-    relative_path: Option<String>,
-    name: Option<String>,
-    relative_path_type: Option<String>,
-    has_relative_path: Option<String>,
-    /// The `Dir` of each `<RelativePathElement>` of a Live 10 relative path.
-    dirs: Vec<String>,
-}
-
 #[derive(Default)]
 pub(super) struct Samples {
     /// Depth of the `<SampleRef>` being read, `None` outside one.
     open_at: Option<usize>,
-    current: SampleRef,
+    current: FileRefBuilder,
     /// Every distinct ref, by path, in document order.
     refs: Vec<Reference>,
     seen: HashSet<String>,
@@ -36,7 +26,7 @@ impl Visitor for Samples {
         let Some(open_at) = self.open_at else {
             if path.at(path.depth() - 1) == Some("SampleRef") {
                 self.open_at = Some(path.depth());
-                self.current = SampleRef::default();
+                self.current = FileRefBuilder::default();
             }
             return;
         };
@@ -45,20 +35,18 @@ impl Visitor for Samples {
         if path.at(open_at) != Some("FileRef") {
             return;
         }
-        let current = &mut self.current;
         match path.depth() - open_at {
-            2 => match path.at(open_at + 1) {
-                Some("Path") => set_once(&mut current.path, tag),
-                Some("RelativePath") => set_once(&mut current.relative_path, tag),
-                Some("Name") => set_once(&mut current.name, tag),
-                Some("RelativePathType") => set_once(&mut current.relative_path_type, tag),
-                Some("HasRelativePath") => set_once(&mut current.has_relative_path, tag),
-                _ => {}
-            },
+            2 => {
+                if let Some(elem) = path.at(open_at + 1) {
+                    let value = tag.attr("Value");
+                    self.current.feed_child(elem, value.as_deref());
+                }
+            }
             3 if path.at(open_at + 1) == Some("RelativePath")
                 && path.at(open_at + 2) == Some("RelativePathElement") =>
             {
-                current.dirs.push(tag.attr("Dir").unwrap_or_default());
+                self.current
+                    .push_relative_dir(tag.attr("Dir").unwrap_or_default());
             }
             _ => {}
         }
@@ -69,7 +57,8 @@ impl Visitor for Samples {
             return;
         }
         self.open_at = None;
-        if let Some(reference) = std::mem::take(&mut self.current).reference()
+        let file_ref = std::mem::take(&mut self.current).build();
+        if let Some(reference) = to_dit_sample_ref(file_ref)
             && self.seen.insert(reference.path.clone())
         {
             self.refs.push(reference);
@@ -93,59 +82,22 @@ impl Samples {
     }
 }
 
-fn set_once(slot: &mut Option<String>, tag: &Tag) {
-    if slot.is_none() {
-        *slot = tag.attr("Value");
-    }
-}
-
-impl SampleRef {
-    /// The reference this ref makes. Its path is the absolute `Path`, else the `RelativePath`, else (a Live 10 ref)
-    /// the relative path its elements spell, else the `Name`; `None` when the ref names nothing. Its kind is the one
-    /// its `RelativePathType` gives (3 project, 5 and 6 library, anything else outside) and, for a project ref, it
-    /// carries the relative path.
-    fn reference(&self) -> Option<Reference> {
-        let non_empty = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
-        let name = non_empty(&self.name);
-        let relative = non_empty(&self.relative_path)
-            .or_else(|| name.as_deref().and_then(|name| self.element_path(name)));
-        let path = non_empty(&self.path)
-            .or_else(|| relative.clone())
-            .or(name)?;
-        let kind = match self.relative_path_type.as_deref() {
-            Some("3") => SampleKind::Project,
-            Some("5" | "6") => SampleKind::Library,
-            _ => SampleKind::Outside,
-        };
-        Some(Reference {
-            path,
-            kind,
-            relative: relative.filter(|_| kind == SampleKind::Project),
-            object: None,
-            size: None,
-        })
-    }
-
-    /// The relative path a Live 10 ref spells out as
-    /// `<RelativePath><RelativePathElement Dir="…"/>…</RelativePath>` beside its
-    /// `<Name>`, when it says the file is inside the project folder
-    /// (`HasRelativePath` true, `RelativePathType` 3). `None` when it does not
-    /// say where the file is: a directory step Live writes empty (a step up),
-    /// or any other type.
-    fn element_path(&self, name: &str) -> Option<String> {
-        if self.relative_path_type.as_deref() != Some("3")
-            || !self
-                .has_relative_path
-                .as_deref()
-                .is_some_and(|flag| flag.eq_ignore_ascii_case("true"))
-            || self.dirs.iter().any(String::is_empty)
-        {
-            return None;
-        }
-        let mut parts: Vec<&str> = self.dirs.iter().map(String::as_str).collect();
-        parts.push(name);
-        Some(parts.join("/"))
-    }
+fn to_dit_sample_ref(file_ref: als::ir::AlsFileRef) -> Option<Reference> {
+    let path = file_ref.primary_path()?.to_string();
+    let kind = match file_ref.kind() {
+        AlsSampleKind::Project => SampleKind::Project,
+        AlsSampleKind::Library => SampleKind::Library,
+        AlsSampleKind::Outside => SampleKind::Outside,
+    };
+    Some(Reference {
+        path,
+        kind,
+        relative: file_ref
+            .relative_path
+            .filter(|_| kind == SampleKind::Project),
+        object: None,
+        size: None,
+    })
 }
 
 #[cfg(test)]

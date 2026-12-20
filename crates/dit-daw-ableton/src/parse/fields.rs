@@ -1,13 +1,10 @@
 //! The set's scalar fields, read by tag path under `LiveSet`: tempo and time
 //! signature from the master track, the scale, and the track and scene counts.
 
+use als::schema::{decode_root_note, format_packed_time_signature};
 use dit_core::SetMeta;
 
 use super::{Path, Tag, Visitor};
-
-const ROOT_NOTE_NAMES: [&str; 12] = [
-    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-];
 
 /// The master track's mixer: `MainTrack` in Live 12, `MasterTrack` before it.
 const MASTER_MIXER: [&str; 5] = [
@@ -17,13 +14,6 @@ const MASTER_MIXER: [&str; 5] = [
     "DeviceChain",
     "Mixer",
 ];
-
-/// Live packs a time signature into one number: the numerator less one, plus
-/// this much for each doubling of the denominator.
-const TIME_SIGNATURE_STEP: i64 = 99;
-
-/// Live offers denominators 1, 2, 4, 8 and 16.
-const MAX_DENOMINATOR_STEPS: i64 = 4;
 
 #[derive(Default)]
 pub(super) struct Fields {
@@ -144,22 +134,12 @@ fn whole_number(tag: &Tag) -> Option<u32> {
     value.parse().ok()
 }
 
-/// `numerator = v % 99 + 1`, `denominator = 2^(v / 99)`: 201 is 4/4, 302 is
-/// 6/8. `None` for a value that is not a whole number, or is outside what Live
-/// can write.
 fn decode_time_signature(value: &str) -> Option<String> {
-    let value: i64 = value.trim().parse().ok()?;
-    if !(0..(MAX_DENOMINATOR_STEPS + 1) * TIME_SIGNATURE_STEP).contains(&value) {
-        return None;
-    }
-    let numerator = value % TIME_SIGNATURE_STEP + 1;
-    let denominator = 1_i64 << (value / TIME_SIGNATURE_STEP);
-    Some(format!("{numerator}/{denominator}"))
+    format_packed_time_signature(value)
 }
 
 fn root_note(tag: &Tag) -> Option<String> {
-    let index: usize = whole_number(tag)?.try_into().ok()?;
-    ROOT_NOTE_NAMES.get(index).map(|name| (*name).to_string())
+    decode_root_note(whole_number(tag)?).map(str::to_string)
 }
 
 /// Live 11 and earlier write the scale's name ("Minor"); Live 12 writes a bare
