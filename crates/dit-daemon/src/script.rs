@@ -13,9 +13,9 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -140,61 +140,18 @@ fn write_port_file(folder: &Path, port: u16, nonce: &str) -> io::Result<()> {
 
 impl ScriptServer {
     /// Listens on a loopback port of the system's choosing, writes the port file in `folder` (the script's own
-    /// folder) and sends what the script says to `events`. `app` is the version the greeting names.
-    /// Overlapping connections are serialized so a superseded connection never delivers stale messages or
-    /// `Disconnected` after a newer connection has said hello.
-    pub fn start(
-        folder: &Path,
-        app: &str,
-        events: Sender<ScriptEvent>,
-    ) -> io::Result<ScriptServer> {
-        let active: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
-        let emit: EventSink = Arc::new(move |conn_id, event| {
-            let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
-            match &event {
-                ScriptEvent::Connected { .. } => {
-                    if active.is_some_and(|current| conn_id < current) {
-                        return true;
-                    }
-                    *active = Some(conn_id);
-                }
-                ScriptEvent::Message(_) => {
-                    if *active != Some(conn_id) {
-                        return true;
-                    }
-                }
-                ScriptEvent::Disconnected => {
-                    if *active != Some(conn_id) {
-                        return true;
-                    }
-                    *active = None;
-                }
-            }
-            events.send(event).is_ok()
-        });
-        Self::start_limited_sink(
-            folder,
-            app,
-            emit,
-            Limits {
-                hello_within: HELLO_WITHIN,
-                max_open: MAX_OPEN,
-            },
-        )
-    }
-
-    /// Like [`ScriptServer::start`], tagging every event with a monotonically increasing connection id so
-    /// downstream consumers (such as `Daemon`) can ignore superseded connections cleanly.
+    /// folder) and sends what the script says to `events`, tagging every event with a monotonically increasing
+    /// connection id so downstream consumers (such as `Daemon`) can ignore superseded connections cleanly.
+    /// `app` is the version the greeting names.
     pub fn start_tagged(
         folder: &Path,
         app: &str,
         events: Sender<(u64, ScriptEvent)>,
     ) -> io::Result<ScriptServer> {
-        let emit: EventSink = Arc::new(move |conn_id, event| events.send((conn_id, event)).is_ok());
-        Self::start_limited_sink(
+        Self::start_limited(
             folder,
             app,
-            emit,
+            events,
             Limits {
                 hello_within: HELLO_WITHIN,
                 max_open: MAX_OPEN,
@@ -202,21 +159,10 @@ impl ScriptServer {
         )
     }
 
-    #[cfg(test)]
     fn start_limited(
         folder: &Path,
         app: &str,
-        events: Sender<ScriptEvent>,
-        limits: Limits,
-    ) -> io::Result<ScriptServer> {
-        let emit: EventSink = Arc::new(move |_conn_id, event| events.send(event).is_ok());
-        Self::start_limited_sink(folder, app, emit, limits)
-    }
-
-    fn start_limited_sink(
-        folder: &Path,
-        app: &str,
-        emit: EventSink,
+        events: Sender<(u64, ScriptEvent)>,
         limits: Limits,
     ) -> io::Result<ScriptServer> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -242,8 +188,8 @@ impl ScriptServer {
                     let Some(counted) = Open::take(&open, limits.max_open) else {
                         continue;
                     };
-                    let (emit, nonce, app, next_conn_id) = (
-                        emit.clone(),
+                    let (events, nonce, app, next_conn_id) = (
+                        events.clone(),
                         nonce.clone(),
                         app.clone(),
                         next_conn_id.clone(),
@@ -256,7 +202,7 @@ impl ScriptServer {
                             &nonce,
                             &app,
                             &next_conn_id,
-                            &emit,
+                            &events,
                         );
                         drop(counted);
                     });
@@ -361,8 +307,6 @@ impl Drop for Open {
     }
 }
 
-type EventSink = Arc<dyn Fn(u64, ScriptEvent) -> bool + Send + Sync>;
-
 fn serve(
     stream: TcpStream,
     accepted: Instant,
@@ -370,7 +314,7 @@ fn serve(
     nonce: &str,
     app: &str,
     next_conn_id: &AtomicU64,
-    emit: &EventSink,
+    events: &Sender<(u64, ScriptEvent)>,
 ) {
     let Ok(read_half) = stream.try_clone() else {
         return;
@@ -401,17 +345,19 @@ fn serve(
         live: hello.live,
         script: hello.script,
     };
-    if !emit(conn_id, connected) {
+    if events.send((conn_id, connected)).is_err() {
         return;
     }
     while let Ok(Some(line)) = read_line(&mut reader) {
         if let Ok(message) = serde_json::from_str::<ScriptMessage>(&line)
-            && !emit(conn_id, ScriptEvent::Message(message))
+            && events
+                .send((conn_id, ScriptEvent::Message(message)))
+                .is_err()
         {
             return;
         }
     }
-    let _ = emit(conn_id, ScriptEvent::Disconnected);
+    let _ = events.send((conn_id, ScriptEvent::Disconnected));
 }
 
 #[cfg(test)]
@@ -421,10 +367,14 @@ mod tests {
 
     use super::*;
 
-    fn start() -> (tempfile::TempDir, ScriptServer, Receiver<ScriptEvent>) {
+    fn start() -> (
+        tempfile::TempDir,
+        ScriptServer,
+        Receiver<(u64, ScriptEvent)>,
+    ) {
         let folder = tempfile::tempdir().unwrap();
         let (sender, events) = mpsc::channel();
-        let server = ScriptServer::start(folder.path(), "9.9.9", sender).unwrap();
+        let server = ScriptServer::start_tagged(folder.path(), "9.9.9", sender).unwrap();
         (folder, server, events)
     }
 
@@ -442,10 +392,11 @@ mod tests {
         )
     }
 
-    fn next(events: &Receiver<ScriptEvent>) -> ScriptEvent {
+    fn next(events: &Receiver<(u64, ScriptEvent)>) -> ScriptEvent {
         events
             .recv_timeout(Duration::from_secs(5))
             .expect("an event")
+            .1
     }
 
     fn hello(nonce: &str) -> String {
@@ -577,7 +528,13 @@ mod tests {
         assert!(!folder.path().join("port").exists());
     }
 
-    fn start_limited(limits: Limits) -> (tempfile::TempDir, ScriptServer, Receiver<ScriptEvent>) {
+    fn start_limited(
+        limits: Limits,
+    ) -> (
+        tempfile::TempDir,
+        ScriptServer,
+        Receiver<(u64, ScriptEvent)>,
+    ) {
         let folder = tempfile::tempdir().unwrap();
         let (sender, events) = mpsc::channel();
         let server = ScriptServer::start_limited(folder.path(), "9.9.9", sender, limits).unwrap();

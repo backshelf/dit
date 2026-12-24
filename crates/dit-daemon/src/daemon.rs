@@ -258,9 +258,7 @@ impl Daemon {
         match input {
             Input::Fs(event) => self.fs_event(event),
             Input::FsError(error) => self.fs_error(error),
-            Input::Script(event) => self.script_event(None, event),
-            Input::ScriptConn { conn_id, event } => self.script_event(Some(conn_id), event),
-            Input::LogPolled(state) => self.log_polled_for(String::new(), state),
+            Input::ScriptConn { conn_id, event } => self.script_event(conn_id, event),
             Input::DawLogPolled { daw_id, state } => self.log_polled_for(daw_id, state),
             Input::WindowsPolled(windows) => self.windows_polled(windows),
             Input::Tick => self.tick(),
@@ -1158,51 +1156,42 @@ impl Daemon {
 
     // ---- the open set
 
-    fn script_event(&mut self, conn_id: Option<u64>, event: ScriptEvent) {
+    fn script_event(&mut self, conn_id: u64, event: ScriptEvent) {
         let now = self.now();
         match &event {
             ScriptEvent::Connected { .. } => {
-                if let Some(id) = conn_id {
-                    if self.active_script_conn.is_some_and(|active| id < active) {
-                        return;
-                    }
-                    self.active_script_conn = Some(id);
+                if self
+                    .active_script_conn
+                    .is_some_and(|active| conn_id < active)
+                {
+                    return;
                 }
+                self.active_script_conn = Some(conn_id);
                 self.script_connected = true;
             }
             ScriptEvent::Disconnected => {
-                if let Some(id) = conn_id {
-                    if self.active_script_conn != Some(id) {
-                        return;
-                    }
-                    self.active_script_conn = None;
-                } else {
-                    self.active_script_conn = None;
+                if self.active_script_conn != Some(conn_id) {
+                    return;
                 }
+                self.active_script_conn = None;
                 self.script_connected = false;
                 self.chain.report(Signal::Script, now, None);
             }
             ScriptEvent::Message(ScriptMessage::Document { path, .. }) => {
-                if let Some(id) = conn_id
-                    && self.active_script_conn != Some(id)
-                {
+                if self.active_script_conn != Some(conn_id) {
                     return;
                 }
                 self.chain
                     .report(Signal::Script, now, path.as_ref().map(PathBuf::from));
             }
             ScriptEvent::Message(ScriptMessage::Closed) => {
-                if let Some(id) = conn_id
-                    && self.active_script_conn != Some(id)
-                {
+                if self.active_script_conn != Some(conn_id) {
                     return;
                 }
                 self.chain.report(Signal::Script, now, None);
             }
             ScriptEvent::Message(_) => {
-                if let Some(id) = conn_id
-                    && self.active_script_conn != Some(id)
-                {
+                if self.active_script_conn != Some(conn_id) {
                     return;
                 }
             }
@@ -1236,7 +1225,6 @@ impl Daemon {
         self.log_states.insert(daw_id.clone(), state);
         self.log_running = self.log_states.values().any(|s| s.running);
         // Prefer the just-updated running DAW's open set, then any other running DAW's open set.
-        // Only fall back to a non-running state's set when a single legacy untagged slot is used.
         let open_set = self
             .log_states
             .get(&daw_id)
@@ -1247,13 +1235,6 @@ impl Daemon {
                     .values()
                     .find(|s| s.running && s.set.is_some())
                     .and_then(|s| s.set.clone())
-            })
-            .or_else(|| {
-                if self.log_states.len() == 1 && daw_id.is_empty() {
-                    self.log_states.get("").and_then(|s| s.set.clone())
-                } else {
-                    None
-                }
             });
         self.chain.report(Signal::Log, now, open_set);
         self.update_running();
@@ -2074,16 +2055,20 @@ mod tests {
         let mut h = with_recorded_set();
         let set = h.set_id();
         h.at(0);
-        h.daemon.on_event(Input::Script(ScriptEvent::Connected {
-            live: "12.4.6".into(),
-            script: "1".into(),
-        }));
-        h.daemon.on_event(Input::Script(ScriptEvent::Message(
-            ScriptMessage::Document {
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Connected {
+                live: "12.4.6".into(),
+                script: "1".into(),
+            },
+        });
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Message(ScriptMessage::Document {
                 path: Some(h.set().display().to_string()),
                 at: T0,
-            },
-        )));
+            }),
+        });
 
         let events = h.drain();
         let open = events.iter().find_map(|e| match e {
@@ -2107,12 +2092,13 @@ mod tests {
         );
 
         h.at(S);
-        h.daemon.on_event(Input::Script(ScriptEvent::Message(
-            ScriptMessage::Transport {
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Message(ScriptMessage::Transport {
                 playing: true,
                 recording: false,
-            },
-        )));
+            }),
+        });
         h.at(60 * S);
         h.daemon.tick();
         assert_eq!(
@@ -2122,8 +2108,10 @@ mod tests {
         );
 
         h.at(90 * S);
-        h.daemon
-            .on_event(Input::Script(ScriptEvent::Message(ScriptMessage::Closed)));
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Message(ScriptMessage::Closed),
+        });
         let spans = h.repo.segments(&set, "main").unwrap();
         assert_eq!(spans.len(), 1);
         assert_eq!((spans[0].start, spans[0].end), (T0, T0 + 90 * S));
@@ -2146,11 +2134,22 @@ mod tests {
             group_id: None,
             devices: vec![],
         }];
-        h.daemon
-            .on_event(Input::Script(ScriptEvent::Message(ScriptMessage::Tracks {
-                tracks,
-            })));
-        h.daemon.on_event(Input::Script(ScriptEvent::Disconnected));
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Connected {
+                live: "12.4.6".into(),
+                script: "1".into(),
+            },
+        });
+        h.drain();
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Message(ScriptMessage::Tracks { tracks }),
+        });
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Disconnected,
+        });
         let seen: Vec<_> = h
             .drain()
             .into_iter()
@@ -2180,16 +2179,20 @@ mod tests {
         let other = h.dir.parent().unwrap().join("Other Project");
         fs::create_dir_all(&other).unwrap();
         write_set(&other.join("New.fset"), "n", T0);
-        let doc = |path: &Path| {
-            Input::Script(ScriptEvent::Message(ScriptMessage::Document {
+        let doc = |path: &Path| Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Message(ScriptMessage::Document {
                 path: Some(path.display().to_string()),
                 at: T0,
-            }))
+            }),
         };
-        h.daemon.on_event(Input::Script(ScriptEvent::Connected {
-            live: "x".into(),
-            script: "1".into(),
-        }));
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Connected {
+                live: "x".into(),
+                script: "1".into(),
+            },
+        });
 
         h.daemon.on_event(doc(&other.join("New.fset")));
         h.daemon.on_event(doc(&h.set()));
@@ -2219,16 +2222,20 @@ mod tests {
     #[test]
     fn untracked_open_sets_report_why_and_direct_child_sets_auto_arm() {
         let mut h = with_recorded_set();
-        let doc = |path: &Path| {
-            Input::Script(ScriptEvent::Message(ScriptMessage::Document {
+        let doc = |path: &Path| Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Message(ScriptMessage::Document {
                 path: Some(path.display().to_string()),
                 at: T0,
-            }))
+            }),
         };
-        h.daemon.on_event(Input::Script(ScriptEvent::Connected {
-            live: "x".into(),
-            script: "1".into(),
-        }));
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Connected {
+                live: "x".into(),
+                script: "1".into(),
+            },
+        });
 
         // 1. Declined DAW project folder outside any tracked repo -> ProjectFolder.
         let untracked_project = h.dir.parent().unwrap().join("Declined Project");
@@ -2342,16 +2349,20 @@ mod tests {
         let set_id = h.set_id();
         let path = h.set();
         h.at(0);
-        h.daemon.on_event(Input::Script(ScriptEvent::Connected {
-            live: "12.0".into(),
-            script: "1".into(),
-        }));
-        h.daemon.on_event(Input::Script(ScriptEvent::Message(
-            ScriptMessage::Document {
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Connected {
+                live: "12.0".into(),
+                script: "1".into(),
+            },
+        });
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Message(ScriptMessage::Document {
                 path: Some(path.display().to_string()),
                 at: T0,
-            },
-        )));
+            }),
+        });
         h.at(60 * S);
         h.daemon.tick();
         // Go idle (past 15 minutes) so the open segment closes at T0 + 0.
@@ -2362,12 +2373,13 @@ mod tests {
 
         // File -> New arrives at T0 + 25 min: must not open a phantom [t, t] segment on the previous set.
         h.at(25 * 60 * S);
-        h.daemon.on_event(Input::Script(ScriptEvent::Message(
-            ScriptMessage::Document {
+        h.daemon.on_event(Input::ScriptConn {
+            conn_id: 1,
+            event: ScriptEvent::Message(ScriptMessage::Document {
                 path: None,
                 at: T0 + 25 * 60 * S,
-            },
-        )));
+            }),
+        });
         let after = h.repo.segments(&set_id, "main").unwrap();
         assert_eq!(after, before);
     }
