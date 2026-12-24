@@ -69,7 +69,7 @@ pub use backend::{
 };
 pub use client::{
     Client, HTTPS_DOCS_URL, HUB_PREFIX, Instance, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
-    RefusalHandler, Remote, Token, download_timeout, hub_name, upload_timeout,
+    RefusalHandler, Remote, Token, default_http_agent, download_timeout, hub_name, upload_timeout,
 };
 #[cfg(feature = "store")]
 pub use fetch_objects::{FetchError, Object};

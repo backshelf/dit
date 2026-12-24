@@ -5,20 +5,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
 use dit_core::meta::{ClipCounts, PluginInfo, SetMeta, SetStructure, StructureTrack, TrackKind};
+pub use dit_core::remote::MAX_OBJECT_BYTES;
 use dit_core::repo::{Commit, CommitKind, Save};
+pub use dit_core::store::PACK_HEADER_LEN as RECORD_HEADER_BYTES;
 use dit_core::store::cdc;
 use dit_core::store::{
     LEAF_INLINE_MAX, LeafEntry, ObjectId, ObjectKind, PartEntry, TreeObject, decode_chunked,
-    decode_tree, encode_chunked, encode_tree,
+    decode_pack_header_raw, decode_tree, encode_chunked, encode_pack_record, encode_tree,
 };
 use dit_core::tree::{LeafKind, PartKind};
 use sha2::{Digest, Sha256};
-
-/// Maximum compressed or decompressed object size allowed by the protocol.
-pub const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
-
-/// Fixed pack record header size: 32-byte ID + 1-byte kind + 4-byte LE length.
-pub const RECORD_HEADER_BYTES: usize = 32 + 1 + 4;
 
 const ZSTD_LEVEL: i32 = 3;
 
@@ -73,10 +69,8 @@ pub fn encode_pack(objects: &[BuiltObject]) -> Vec<u8> {
         .sum();
     let mut out = Vec::with_capacity(total);
     for obj in objects {
-        out.extend_from_slice(obj.id.as_bytes());
-        out.push(obj.kind.as_byte());
-        out.extend_from_slice(&(obj.frame.len() as u32).to_le_bytes());
-        out.extend_from_slice(&obj.frame);
+        encode_pack_record(&obj.id, obj.kind, &obj.frame, &mut out)
+            .expect("pack object frame fits in u32 length");
     }
     out
 }
@@ -100,12 +94,14 @@ pub fn decode_and_verify_pack(
     let mut index = 0usize;
 
     while !rest.is_empty() {
-        let header = rest
+        let header_bytes = rest
             .get(..RECORD_HEADER_BYTES)
             .ok_or_else(|| "fetch pack truncated inside record header".to_string())?;
-        let id = ObjectId::from_bytes(header[..32].try_into().expect("32-byte id"));
-        let kind_byte = header[32];
-        let length = u32::from_le_bytes(header[33..37].try_into().expect("4-byte len")) as usize;
+        let header = decode_pack_header_raw(header_bytes)
+            .map_err(|err| format!("fetch pack malformed record header: {err}"))?;
+        let id = header.id;
+        let kind_byte = header.kind_byte;
+        let length = header.payload_len as usize;
 
         if length > MAX_OBJECT_BYTES {
             return Err(format!(
@@ -129,7 +125,8 @@ pub fn decode_and_verify_pack(
             ));
         }
 
-        let kind = ObjectKind::from_byte(kind_byte)
+        let kind = header
+            .kind
             .ok_or_else(|| format!("object {id} has unknown kind byte {kind_byte}"))?;
         let decoder = zstd::stream::read::Decoder::new(frame)
             .map_err(|err| format!("object {id} failed to initialize zstd decoder: {err}"))?;
