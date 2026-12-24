@@ -40,8 +40,13 @@ struct Subscriber {
     sender: Sender<FsEvent>,
 }
 
+struct ErrorListener {
+    id: u64,
+    sender: Sender<FsError>,
+}
+
 type Subscribers = Arc<Mutex<Vec<Subscriber>>>;
-type ErrorListeners = Arc<Mutex<Vec<Sender<FsError>>>>;
+type ErrorListeners = Arc<Mutex<Vec<ErrorListener>>>;
 
 /// Removes the Windows verbatim prefix (`\\?\` or `\\?\UNC\`) that `std::fs::canonicalize`
 /// adds, so canonical prefixes match the ordinary paths `notify` emits.
@@ -147,7 +152,7 @@ fn dispatch_error(listeners: &ErrorListeners, error: &notify::Error) {
         paths: error.paths.iter().map(|p| strip_verbatim(p)).collect(),
     };
     let mut listeners = listeners.lock().unwrap_or_else(|e| e.into_inner());
-    listeners.retain(|sender| sender.send(fs_error.clone()).is_ok());
+    listeners.retain(|listener| listener.sender.send(fs_error.clone()).is_ok());
 }
 
 struct WatcherInner {
@@ -222,6 +227,21 @@ impl Drop for Subscription {
     }
 }
 
+/// A watcher error listener registration; dropping it unregisters the listener and closes its channel.
+pub struct ErrorSubscription {
+    id: u64,
+    listeners: ErrorListeners,
+}
+
+impl Drop for ErrorSubscription {
+    fn drop(&mut self) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|listener| listener.id != self.id);
+    }
+}
+
 impl Fswatch {
     pub fn new() -> notify::Result<Fswatch> {
         let subscribers: Subscribers = Arc::default();
@@ -246,11 +266,17 @@ impl Fswatch {
     }
 
     /// Registers a listener to receive OS watcher errors (overflows, watch-limit exhaustion, etc.).
-    pub fn on_error(&self, sender: Sender<FsError>) {
+    /// Dropping the returned [`ErrorSubscription`] unregisters the listener and closes its channel.
+    pub fn on_error(&self, sender: Sender<FsError>) -> ErrorSubscription {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.error_listeners
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(sender);
+            .push(ErrorListener { id, sender });
+        ErrorSubscription {
+            id,
+            listeners: self.error_listeners.clone(),
+        }
     }
 
     /// Sends `sender` an [`FsEvent`] for every change under `prefix` that `filter` accepts, watching `prefix`
@@ -516,8 +542,14 @@ mod tests {
         let listeners: ErrorListeners = Arc::default();
         let (tx1, rx1) = mpsc::channel();
         let (tx2, rx2) = mpsc::channel();
-        listeners.lock().unwrap().push(tx1);
-        listeners.lock().unwrap().push(tx2);
+        listeners
+            .lock()
+            .unwrap()
+            .push(ErrorListener { id: 1, sender: tx1 });
+        listeners
+            .lock()
+            .unwrap()
+            .push(ErrorListener { id: 2, sender: tx2 });
         drop(rx2);
 
         let err = notify::Error::generic("buffer overflow")
@@ -528,6 +560,16 @@ mod tests {
         assert!(got.message.contains("buffer overflow"));
         assert_eq!(got.paths, vec![PathBuf::from("/p/Song Project")]);
         assert_eq!(listeners.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dropping_error_subscription_unregisters_listener_and_disconnects_channel() {
+        let fswatch = Fswatch::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let sub = fswatch.on_error(tx);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(sub);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]

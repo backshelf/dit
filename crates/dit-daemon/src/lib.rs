@@ -31,7 +31,7 @@ pub mod title;
 #[cfg(test)]
 mod test_support;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use daemon::{Config, Daemon};
 pub use event::{DaemonEvent, Input};
@@ -45,6 +45,13 @@ pub use runner::{CoreOptions, CoreRunning, start_core};
 /// Milliseconds since the epoch. Injected so tests own the time.
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> i64;
+
+    /// Upper bound on how long a worker sleeps while waiting for a deadline on this clock.
+    /// Production wall clocks return `None` to wait for the exact deadline; fake test clocks
+    /// return a short cap so simulated time advances are observed promptly.
+    fn max_wait(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub struct SystemClock;
