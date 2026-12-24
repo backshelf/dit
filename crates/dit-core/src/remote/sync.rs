@@ -34,7 +34,9 @@ pub enum SyncProgress {
 /// Errors returned by `clone`, `fetch` and `pull`.
 #[derive(Debug, Error)]
 pub enum SyncError {
-    #[error("This repo has not been pushed yet. Run dit push first.")]
+    #[error(
+        "This repo is not bound to a remote. Run dit remote add <path> or bind it with a hub integration first."
+    )]
     NotBound,
     #[error("This repo pushes to {bound}; dit is signed in to {signed_in}. Run dit login {bound}.")]
     OtherInstance { bound: String, signed_in: String },
