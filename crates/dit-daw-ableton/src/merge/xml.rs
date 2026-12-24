@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 use dit_core::DawError;
 use regex::Regex;
 
+use crate::xml_scan::{BLOB_TAGS, Markup, iter_attrs, read_markup};
+
 pub(crate) const TRACK_TAGS: [&str; 4] = ["AudioTrack", "MidiTrack", "ReturnTrack", "GroupTrack"];
 pub(crate) const SECTION_TRACK_TAGS: [&str; 3] = ["MainTrack", "MasterTrack", "PreHearTrack"];
 pub(crate) const ROUTING_PARENT_TAGS: [&str; 5] = [
@@ -17,7 +19,6 @@ pub(crate) const ROUTING_PARENT_TAGS: [&str; 5] = [
     "MidiInputRouting",
     "Routable",
 ];
-pub(crate) const BLOB_TAGS: [&str; 3] = ["Buffer", "ProcessorState", "ControllerState"];
 
 /// Returns `true` for every Ableton Live element whose `Id` attribute allocates from the
 /// document-wide `<LiveSet><NextPointeeId>` sequence:
@@ -72,8 +73,6 @@ pub(crate) enum ScanEvent {
     },
 }
 
-const DELIMITED: [(&[u8], &[u8]); 3] = [(b"<!--", b"-->"), (b"<![CDATA[", b"]]>"), (b"<?", b"?>")];
-
 /// Walks `xml` bytes, invoking `on_event` for every open, self-closing, and close tag while
 /// skipping comments, CDATA sections, processing instructions, and declarations. Every tag and
 /// attribute span carries exact byte offsets inside `xml` so callers can apply surgical
@@ -85,140 +84,145 @@ pub(crate) fn scan_xml_tags(
     let mut pos = 0;
     while let Some(rel) = xml[pos..].iter().position(|&b| b == b'<') {
         let start = pos + rel;
-        let rest = &xml[start..];
-
-        let mut handled_delimited = false;
-        for (open, close) in DELIMITED {
-            if rest.starts_with(open) {
-                let end = find_bytes(xml, close, start + open.len()).ok_or_else(|| {
-                    DawError::Malformed(format!("unterminated markup at byte {start}"))
+        let (markup, end) = read_markup(xml, start)?;
+        match markup {
+            Markup::Open {
+                name,
+                attrs,
+                self_closing,
+            } => {
+                let attrs_offset = start + 1 + name.len();
+                let name = std::str::from_utf8(name)
+                    .map_err(|e| DawError::Malformed(format!("invalid utf-8 in tag name: {e}")))?
+                    .to_owned();
+                let attrs = parse_attr_spans(attrs, attrs_offset)?;
+                on_event(ScanEvent::Open {
+                    name,
+                    attrs,
+                    self_closing,
+                    start,
+                    end,
                 })?;
-                pos = end + close.len();
-                handled_delimited = true;
-                break;
             }
+            Markup::Close { name } => {
+                let name = std::str::from_utf8(name)
+                    .map_err(|e| DawError::Malformed(format!("invalid utf-8 in closing tag: {e}")))?
+                    .to_owned();
+                on_event(ScanEvent::Close { name, start, end })?;
+            }
+            Markup::Other => {}
         }
-        if handled_delimited {
-            continue;
-        }
-
-        let end = find_tag_end(xml, start)?;
-        let inner = &xml[start + 1..end - 1];
-        if inner.starts_with(b"!") {
-            pos = end;
-            continue;
-        }
-
-        if let Some(close_name) = inner.strip_prefix(b"/") {
-            let name = std::str::from_utf8(close_name.trim_ascii_end())
-                .map_err(|e| DawError::Malformed(format!("invalid utf-8 in closing tag: {e}")))?
-                .to_owned();
-            on_event(ScanEvent::Close { name, start, end })?;
-            pos = end;
-            continue;
-        }
-
-        let (body, self_closing) = match inner.strip_suffix(b"/") {
-            Some(trimmed) => (trimmed, true),
-            None => (inner, false),
-        };
-        let name_len = body
-            .iter()
-            .position(u8::is_ascii_whitespace)
-            .unwrap_or(body.len());
-        let name = std::str::from_utf8(&body[..name_len])
-            .map_err(|e| DawError::Malformed(format!("invalid utf-8 in tag name: {e}")))?
-            .to_owned();
-        let attrs_offset = start + 1 + name_len;
-        let attrs = parse_attr_spans(&body[name_len..], attrs_offset)?;
-        on_event(ScanEvent::Open {
-            name,
-            attrs,
-            self_closing,
-            start,
-            end,
-        })?;
         pos = end;
     }
     Ok(())
 }
 
-pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    haystack
-        .get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|off| from + off)
+/// Tracks open XML element names across leaves and invokes callbacks only outside `BLOB_TAGS`
+/// interiors while keeping the stack balanced on every `Open` and `Close` event.
+#[derive(Debug, Default)]
+pub(crate) struct XmlStack {
+    frames: Vec<String>,
+    blob_depth: usize,
 }
 
-fn find_tag_end(doc: &[u8], start: usize) -> Result<usize, DawError> {
-    let mut quote = None;
-    for (i, &b) in doc.iter().enumerate().skip(start + 1) {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Ok(i + 1),
-            None => {}
+impl XmlStack {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+        self.blob_depth = 0;
+    }
+
+    pub(crate) fn parent(&self) -> Option<&str> {
+        self.frames.last().map(String::as_str)
+    }
+
+    pub(crate) fn grand_parent(&self) -> Option<&str> {
+        self.frames
+            .len()
+            .checked_sub(2)
+            .and_then(|i| self.frames.get(i))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    fn in_blob(&self) -> bool {
+        self.blob_depth > 0
+    }
+
+    fn push(&mut self, name: String) {
+        if BLOB_TAGS.contains(&name.as_str()) {
+            self.blob_depth += 1;
+        }
+        self.frames.push(name);
+    }
+
+    fn pop(&mut self) {
+        if let Some(name) = self.frames.pop()
+            && BLOB_TAGS.contains(&name.as_str())
+        {
+            self.blob_depth -= 1;
         }
     }
-    Err(DawError::Malformed(format!(
-        "unterminated tag at byte {start}"
-    )))
+
+    /// Scans one `LeafKind::Text` leaf, keeping the element stack balanced and invoking `on_event`
+    /// only for tags outside any open `BLOB_TAGS` ancestor.
+    ///
+    /// During both `Open` and `Close` callbacks, `stack` reflects the ancestors of the current
+    /// element (`parent()`, `grand_parent()`, `depth()`, and `is_empty()` match on open and close).
+    pub(crate) fn scan_leaf(
+        &mut self,
+        xml: &[u8],
+        mut on_event: impl FnMut(&XmlStack, &ScanEvent) -> Result<(), DawError>,
+    ) -> Result<(), DawError> {
+        scan_xml_tags(xml, |ev| {
+            match &ev {
+                ScanEvent::Open { self_closing, .. } => {
+                    if !self.in_blob() {
+                        on_event(self, &ev)?;
+                    }
+                    if !*self_closing && let ScanEvent::Open { name, .. } = ev {
+                        self.push(name);
+                    }
+                }
+                ScanEvent::Close { .. } => {
+                    self.pop();
+                    if !self.in_blob() {
+                        on_event(self, &ev)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 fn parse_attr_spans(attrs: &[u8], base_offset: usize) -> Result<Vec<AttrSpan>, DawError> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < attrs.len() {
-        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= attrs.len() {
-            break;
-        }
-        let key_start = i;
-        while i < attrs.len() && attrs[i] != b'=' && !attrs[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let key_end = i;
-        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= attrs.len() || attrs[i] != b'=' {
-            break;
-        }
-        i += 1;
-        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= attrs.len() || (attrs[i] != b'"' && attrs[i] != b'\'') {
-            break;
-        }
-        let quote = attrs[i];
-        i += 1;
-        let val_start = i;
-        while i < attrs.len() && attrs[i] != quote {
-            i += 1;
-        }
-        let val_end = i;
-        if i < attrs.len() {
-            i += 1;
-        }
-        let key = std::str::from_utf8(&attrs[key_start..key_end])
-            .map_err(|e| DawError::Malformed(format!("invalid utf-8 in attribute key: {e}")))?
-            .to_owned();
-        let value = std::str::from_utf8(&attrs[val_start..val_end])
-            .map_err(|e| DawError::Malformed(format!("invalid utf-8 in attribute value: {e}")))?
-            .to_owned();
-        out.push(AttrSpan {
-            key,
-            val_start: base_offset + val_start,
-            val_end: base_offset + val_end,
-            value,
-        });
-    }
-    Ok(out)
+    iter_attrs(attrs)
+        .map(|attr| {
+            let key = std::str::from_utf8(attr.key)
+                .map_err(|e| DawError::Malformed(format!("invalid utf-8 in attribute key: {e}")))?
+                .to_owned();
+            let value = std::str::from_utf8(attr.value)
+                .map_err(|e| DawError::Malformed(format!("invalid utf-8 in attribute value: {e}")))?
+                .to_owned();
+            Ok(AttrSpan {
+                key,
+                val_start: base_offset + attr.val_start,
+                val_end: base_offset + attr.val_end,
+                value,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn attr_span<'a>(attrs: &'a [AttrSpan], key: &str) -> Option<&'a AttrSpan> {
@@ -247,4 +251,102 @@ pub(crate) fn apply_edits(
     }
     out.extend_from_slice(&src[cursor..]);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_xml_tags_rejects_stray_less_than_and_empty_tag_names() {
+        let cases: [&[u8]; 3] = [
+            b"<Ableton><LiveSet <Tracks></Tracks></LiveSet></Ableton>",
+            b"<Ableton>< LiveSet/></Ableton>",
+            b"<Ableton></></Ableton>",
+        ];
+        for xml in cases {
+            assert!(
+                matches!(scan_xml_tags(xml, |_| Ok(())), Err(DawError::Malformed(_))),
+                "{:?} should be rejected as malformed",
+                String::from_utf8_lossy(xml)
+            );
+        }
+    }
+
+    #[test]
+    fn xml_stack_scan_leaf_skips_nested_tags_inside_blob_tags_on_open_and_close() {
+        let xml = concat!(
+            "<AudioTrack Id=\"1\">",
+            "<ProcessorState>",
+            "<Pointee Id=\"99\" />",
+            "<Nested><Buffer><Deep /></Buffer></Nested>",
+            "</ProcessorState>",
+            "<TrackGroupId Value=\"7\" />",
+            "</AudioTrack>",
+        )
+        .as_bytes();
+
+        let mut stack = XmlStack::new();
+        let mut seen = Vec::new();
+        stack
+            .scan_leaf(xml, |st, ev| {
+                match ev {
+                    ScanEvent::Open { name, .. } => {
+                        seen.push((
+                            "open",
+                            name.clone(),
+                            st.parent().map(str::to_owned),
+                            st.grand_parent().map(str::to_owned),
+                            st.depth(),
+                            st.is_empty(),
+                        ));
+                    }
+                    ScanEvent::Close { name, .. } => {
+                        seen.push((
+                            "close",
+                            name.clone(),
+                            st.parent().map(str::to_owned),
+                            st.grand_parent().map(str::to_owned),
+                            st.depth(),
+                            st.is_empty(),
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .expect("valid xml");
+
+        assert!(stack.is_empty());
+        assert_eq!(
+            seen,
+            vec![
+                ("open", "AudioTrack".to_owned(), None, None, 0, true),
+                (
+                    "open",
+                    "ProcessorState".to_owned(),
+                    Some("AudioTrack".to_owned()),
+                    None,
+                    1,
+                    false
+                ),
+                (
+                    "close",
+                    "ProcessorState".to_owned(),
+                    Some("AudioTrack".to_owned()),
+                    None,
+                    1,
+                    false
+                ),
+                (
+                    "open",
+                    "TrackGroupId".to_owned(),
+                    Some("AudioTrack".to_owned()),
+                    None,
+                    1,
+                    false
+                ),
+                ("close", "AudioTrack".to_owned(), None, None, 0, true),
+            ]
+        );
+    }
 }
