@@ -311,18 +311,6 @@ impl HubClient {
         })
     }
 
-    pub fn put_json_once<B: Serialize>(&self, path: &str, body: &B) -> Result<RawResponse, String> {
-        let bytes =
-            serde_json::to_vec(body).map_err(|err| format!("serialize PUT {path}: {err}"))?;
-        self.send_once(
-            "PUT",
-            path,
-            "application/json",
-            &bytes,
-            self.agent.put(self.url(path)),
-        )
-    }
-
     pub fn post_bytes(&self, path: &str, bytes: &[u8]) -> Result<RawResponse, String> {
         self.with_machine_registration(|| {
             self.send_once(

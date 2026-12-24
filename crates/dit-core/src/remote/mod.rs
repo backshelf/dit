@@ -89,9 +89,9 @@ pub fn tls_provider() -> rustls::crypto::CryptoProvider {
 #[cfg(feature = "store")]
 pub use hub::{
     AdoptedSet, CommitItem, CommitSave, Held, HubBranchTip, HubCommitRecord, HubRenamedBranch,
-    HubRenamedSet, HubRepoBranch, HubSetBranch, HubSetCommit, RepoWithSets, Stored, delete_branch,
-    encode_uri_component, get_commit, list_set_branches, list_set_commits, rename_branch,
-    rename_set, repo as get_repo,
+    HubRenamedSet, HubRepoBranch, HubSetCommit, RepoWithSets, Stored, delete_branch,
+    encode_uri_component, get_commit, list_set_commits, rename_branch, rename_set,
+    repo as get_repo,
 };
 pub use multipart::MultipartError;
 #[cfg(feature = "store")]

@@ -224,17 +224,6 @@ impl CoreRunning {
         self.fswatch.clone()
     }
 
-    /// Attaches a remote connection to the push queue, replacing any previous one.
-    /// Every tracked repo is wanted pushed at [`Phase::Commits`].
-    pub fn attach_remote(&self, remote: Arc<Remote>) {
-        self.remote.attach(remote);
-    }
-
-    /// Detaches the push queue, waiting for any push in flight. Saves continue being recorded locally.
-    pub fn detach_remote(&self) {
-        self.remote.detach();
-    }
-
     /// Whether a remote push queue is currently attached.
     pub fn has_remote(&self) -> bool {
         self.remote.has_remote()
