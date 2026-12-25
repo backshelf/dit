@@ -249,16 +249,20 @@ fn hooks_receive_set_opened_switched_and_closed_without_saves_fallback_noise() {
 
     // Upgrading the signal from Log -> Script for the exact same open set must not emit spurious close/open.
     clock.set(T0 + 2_000);
-    daemon.on_event(Input::Script(ScriptEvent::Connected {
-        live: "12.0".into(),
-        script: "1.0".into(),
-    }));
-    daemon.on_event(Input::Script(ScriptEvent::Message(
-        ScriptMessage::Document {
+    daemon.on_event(Input::ScriptConn {
+        conn_id: 1,
+        event: ScriptEvent::Connected {
+            live: "12.0".into(),
+            script: "1.0".into(),
+        },
+    });
+    daemon.on_event(Input::ScriptConn {
+        conn_id: 1,
+        event: ScriptEvent::Message(ScriptMessage::Document {
             path: Some(dir.join(SET_A).to_string_lossy().into_owned()),
             at: T0 + 2_000,
-        },
-    )));
+        }),
+    });
     hooks.snapshot(|rec| {
         assert_eq!(rec.opened.len(), 1);
         assert!(rec.closed.is_empty());
@@ -266,12 +270,13 @@ fn hooks_receive_set_opened_switched_and_closed_without_saves_fallback_noise() {
 
     // Switching to SET_B fires on_set_closed(SET_A) followed by on_set_opened(SET_B).
     clock.set(T0 + 3_000);
-    daemon.on_event(Input::Script(ScriptEvent::Message(
-        ScriptMessage::Document {
+    daemon.on_event(Input::ScriptConn {
+        conn_id: 1,
+        event: ScriptEvent::Message(ScriptMessage::Document {
             path: Some(dir.join(SET_B).to_string_lossy().into_owned()),
             at: T0 + 3_000,
-        },
-    )));
+        }),
+    });
     hooks.snapshot(|rec| {
         assert_eq!(rec.closed.len(), 1);
         assert_eq!(rec.closed[0].path, dir.join(SET_A));
@@ -281,7 +286,10 @@ fn hooks_receive_set_opened_switched_and_closed_without_saves_fallback_noise() {
 
     // Closing the set and quitting DAW fires on_set_closed(SET_B).
     clock.set(T0 + 4_000);
-    daemon.on_event(Input::Script(ScriptEvent::Disconnected));
+    daemon.on_event(Input::ScriptConn {
+        conn_id: 1,
+        event: ScriptEvent::Disconnected,
+    });
     daemon.on_event(Input::DawLogPolled {
         daw_id: "ableton".into(),
         state: LogState {
