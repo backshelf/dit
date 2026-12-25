@@ -12,7 +12,6 @@ import {
 } from "./wasm.js";
 
 export const BLOB = ObjectKind.Blob;
-export const CHUNKED = ObjectKind.Chunked;
 export const TREE = ObjectKind.Tree;
 
 const enc = new TextEncoder();
@@ -26,7 +25,7 @@ function dit(): Dit {
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
 
 /** One object as dit stores it: its id, kind and uncompressed body. */
-export interface PackObject {
+interface PackObject {
   id: Uint8Array;
   kind: ObjectKindValue;
   body: Uint8Array;
@@ -40,7 +39,7 @@ export interface PackRecord {
 }
 
 /** `parts` end to end, as one buffer. */
-export function concat(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
+function concat(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
   let at = 0;
   for (const part of parts) {
@@ -62,14 +61,6 @@ export function idOf(
   return dit().objectId(kind, body);
 }
 
-/** One uncompressed pack record: `[id 32][kind u8][body length u32 LE][body]`. */
-export function packRecord(
-  kind: ObjectKindValue,
-  body: Uint8Array,
-): Uint8Array<ArrayBuffer> {
-  return dit().buildPack([{ kind, body }]);
-}
-
 /** Encodes a `Tree` object body via `dit.wasm`. */
 export function encodeTree(tree: TreeInput): Uint8Array<ArrayBuffer> {
   return dit().encodeTree(tree);
@@ -80,20 +71,6 @@ export function encodeChunked(
   chunkHashes: readonly string[],
 ): Uint8Array<ArrayBuffer> {
   return dit().encodeChunked(chunkHashes);
-}
-
-/** A tree body of one Gap part holding a Text leaf per id (no tags, no part id). */
-export function treeBody(
-  leafIds: readonly Uint8Array[],
-): Uint8Array<ArrayBuffer> {
-  return dit().encodeTree({
-    parts: [
-      {
-        kind: "gap",
-        leaves: leafIds.map((id) => ({ kind: "text", object: hex(id) })),
-      },
-    ],
-  });
 }
 
 /**

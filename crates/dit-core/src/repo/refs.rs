@@ -396,32 +396,6 @@ impl Repo {
         rename_if_exists(&dir.join(old_branch), &dir.join(new_branch))
     }
 
-    /// Every remote tracking branch recorded for `set_id` under `.dit/refs/remotes/<set_id>/`.
-    pub fn remote_branches(&self, set_id: &str) -> Result<BTreeMap<String, ObjectId>, RepoError> {
-        check_set_id(set_id)?;
-        let dir = self.dit_dir().join(REMOTE_REFS_DIR).join(set_id);
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(error) => return Err(io_error(error)),
-        };
-        let mut refs = BTreeMap::new();
-        for entry in entries {
-            let entry = entry.map_err(io_error)?;
-            let name = entry.file_name();
-            let Some(branch) = name.to_str() else {
-                continue;
-            };
-            if branch.starts_with(".tmp-") || check_branch_name(branch).is_err() {
-                continue;
-            }
-            if let Some(id) = self.read_remote_ref(set_id, branch)? {
-                refs.insert(branch.to_string(), id);
-            }
-        }
-        Ok(refs)
-    }
-
     /// Registers a set with a known `set_id` and main file path in `sets.toml` (used by `clone`/`pull`),
     /// optionally registering a non-`main` branch file, setting its save log, and updating local/remote refs
     /// under one lock hold.

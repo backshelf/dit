@@ -31,12 +31,6 @@ pub struct Segment {
     pub source: Source,
 }
 
-impl Segment {
-    pub fn len_ms(&self) -> i64 {
-        self.end - self.start
-    }
-}
-
 /// How long `ms` reads: `2h 14m`, `41m`, `2h`, or `<1m` under a minute. Minutes are floored.
 pub fn format_span(ms: i64) -> String {
     let minutes = ms.max(0) / 60_000;

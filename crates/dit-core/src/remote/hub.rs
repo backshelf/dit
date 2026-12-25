@@ -195,22 +195,6 @@ pub struct HubSetCommit {
     pub machine_name: Option<String>,
 }
 
-/// One active branch row returned by `GET /dit/v1/repos/:id/sets/:setId/branches`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubSetBranch {
-    pub id: i64,
-    pub name: String,
-    #[serde(default)]
-    pub head_commit_hash: Option<String>,
-    #[serde(default)]
-    pub is_current: bool,
-    #[serde(default)]
-    pub commit_count: i64,
-    #[serde(default)]
-    pub save_count: i64,
-}
-
 /// Sets the hub repo `id`'s push-samples switch; the answer is the repo as `repo` reads it. A viewer, or an instance
 /// that will not show the repo, is refused.
 pub(super) fn set_push_samples(
@@ -239,18 +223,6 @@ pub fn repo(remote: &Remote, id: i64) -> Result<RepoWithSets, RemoteError> {
 /// Fetches a commit record by id (`GET /dit/v1/commits/:id`).
 pub fn get_commit(remote: &Remote, commit_id: i64) -> Result<HubCommitRecord, RemoteError> {
     remote.get(&format!("{HUB_PREFIX}/commits/{commit_id}"))
-}
-
-/// Lists active branches of `(repo_id, set_id)` (`GET /dit/v1/repos/:id/sets/:setId/branches`).
-pub fn list_set_branches(
-    remote: &Remote,
-    repo_id: i64,
-    set_id: &str,
-) -> Result<Vec<HubSetBranch>, RemoteError> {
-    remote.get(&format!(
-        "{HUB_PREFIX}/repos/{repo_id}/sets/{}/branches",
-        encode_uri_component(set_id),
-    ))
 }
 
 /// Lists commits of `(repo_id, set_id)` (`GET /dit/v1/repos/:id/sets/:setId/commits`),
