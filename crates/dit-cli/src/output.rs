@@ -208,7 +208,7 @@ pub fn push_refusal(message: &str) -> String {
 
 pub fn remote_show(result: &RemoteShowResult) -> String {
     if !result.bound {
-        return "No remote configured. Run dit remote add <path>, dit push, or dit init --project <name>."
+        return "No remote configured. Run dit remote add <path> or bind this repo with a hub integration."
             .to_string();
     }
     let name = result.name.as_deref().unwrap_or("hub");

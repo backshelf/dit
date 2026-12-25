@@ -784,10 +784,9 @@ fn remote_shows_unbound_bound_verbose_and_rebinds_with_set() {
     // 1. Unbound: offline text + JSON.
     let (unbound_text, _) = source.run(&project_dir, &["remote"]);
     assert_eq!(unbound_text.code, 0);
-    assert!(
-        unbound_text.stdout.contains("No remote configured"),
-        "{}",
-        unbound_text.stdout
+    assert_eq!(
+        unbound_text.stdout.trim(),
+        "No remote configured. Run dit remote add <path> or bind this repo with a hub integration."
     );
     let unbound_json = source.json(&project_dir, &["remote"]);
     assert_eq!(unbound_json["bound"], false);
