@@ -16,8 +16,7 @@ use crate::store::{
     encode_pack_record, read_tree_object,
 };
 
-/// The most bytes one object's frame may take. The instance refuses a larger one.
-pub const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+pub use crate::store::MAX_OBJECT_BYTES;
 
 /// The most bytes a pack grows to before the next record starts another, whatever the instance's upload limit allows:
 /// a smaller pack is a shorter wait for the instance's answer and less to send again after a failure. A record larger
