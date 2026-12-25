@@ -163,25 +163,28 @@ pub fn merge(
 ) -> Result<MergeOutput, CliError> {
     let picks = parse_picks(raw_picks)?;
     let repo = open(cx, cwd)?;
-    let (set_id, target_branch, resolved_source) =
-        resolve_merge_targets(cx, &repo, set, source_branch)?;
+    let (set_id, target_branch, source) = resolve_op_targets(cx, &repo, set, source_branch, true)?;
     let author = cx.author();
-    let is_open = |path: &Path| cx.is_file_open(repo.daw(), path);
+    let is_open = is_open_in_daw(cx, &repo);
 
     let initial = repo
-        .merge(&set_id, &target_branch, &resolved_source, &author, is_open)
+        .merge(&set_id, &target_branch, &source, &author, &is_open)
         .map_err(|err| map_repo_error(&repo, err))?;
+    let to_out = |r| merge_result_to_output(r, &set_id, &target_branch, &source);
 
     match initial {
-        MergeResult::Conflicts { state, report } if !picks.is_empty() => {
-            apply_initial_merge_picks(&repo, *state, report, &picks, is_open)
-        }
-        other => Ok(merge_result_to_output(
-            other,
-            &set_id,
-            &target_branch,
-            &resolved_source,
-        )),
+        MergeResult::Conflicts { state, report } if !picks.is_empty() => apply_initial_picks(
+            &repo,
+            *state,
+            report,
+            &picks,
+            |s| &s.conflicts,
+            || drop(repo.merge_abort(&is_open)),
+            || repo.merge_continue(Some(&picks), &is_open).map(to_out),
+            |k, p| repo.merge_pick(k, p),
+            merge_conflicts_output,
+        ),
+        other => Ok(to_out(other)),
     }
 }
 
@@ -192,36 +195,29 @@ pub fn merge_continue(
     raw_picks: &[String],
 ) -> Result<MergeOutput, CliError> {
     let picks = parse_picks(raw_picks)?;
-    let repo = open(cx, cwd)?;
-    let prior = repo.merge_state()?;
-    let picks_opt = (!picks.is_empty()).then_some(&picks);
-    let result = repo
-        .merge_continue(picks_opt, |path| cx.is_file_open(repo.daw(), path))
-        .map_err(|err| map_repo_error(&repo, err))?;
-    let (set_id, target_branch, source_branch) = prior
-        .map(|s| (s.set_id, s.target_branch, s.source_branch))
-        .unwrap_or_default();
-    Ok(merge_result_to_output(
-        result,
-        &set_id,
-        &target_branch,
-        &source_branch,
-    ))
+    run_repo_op(cx, cwd, |repo, is_open| {
+        let prior = repo.merge_state()?;
+        let result = repo.merge_continue((!picks.is_empty()).then_some(&picks), is_open)?;
+        let (set_id, target, source) = prior
+            .map(|s| (s.set_id, s.target_branch, s.source_branch))
+            .unwrap_or_default();
+        Ok(merge_result_to_output(result, &set_id, &target, &source))
+    })
 }
 
 /// Aborts an in-progress merge without touching the target working file or ref.
 pub fn merge_abort(cx: &Context, cwd: &Path) -> Result<MergeOutput, CliError> {
-    let repo = open(cx, cwd)?;
-    let prior = repo.merge_state()?;
-    repo.merge_abort(|path| cx.is_file_open(repo.daw(), path))
-        .map_err(|err| map_repo_error(&repo, err))?;
-    let (set_id, target_branch, source_branch) = prior
-        .map(|s| (s.set_id, s.target_branch, s.source_branch))
-        .unwrap_or_default();
-    Ok(MergeOutput::Aborted {
-        set_id,
-        target_branch,
-        source_branch,
+    run_repo_op(cx, cwd, |repo, is_open| {
+        let prior = repo.merge_state()?;
+        repo.merge_abort(is_open)?;
+        let (set_id, target_branch, source_branch) = prior
+            .map(|s| (s.set_id, s.target_branch, s.source_branch))
+            .unwrap_or_default();
+        Ok(MergeOutput::Aborted {
+            set_id,
+            target_branch,
+            source_branch,
+        })
     })
 }
 
@@ -237,25 +233,28 @@ pub fn rebase(
 ) -> Result<RebaseOutput, CliError> {
     let picks = parse_picks(raw_picks)?;
     let repo = open(cx, cwd)?;
-    let (set_id, target_branch, resolved_onto) =
-        resolve_rebase_targets(cx, &repo, set, onto_branch)?;
+    let (set_id, target_branch, onto) = resolve_op_targets(cx, &repo, set, onto_branch, false)?;
     let author = cx.author();
-    let is_open = |path: &Path| cx.is_file_open(repo.daw(), path);
+    let is_open = is_open_in_daw(cx, &repo);
 
     let initial = repo
-        .rebase(&set_id, &target_branch, &resolved_onto, &author, is_open)
+        .rebase(&set_id, &target_branch, &onto, &author, &is_open)
         .map_err(|err| map_repo_error(&repo, err))?;
+    let to_out = |r| rebase_result_to_output(r, &set_id, &target_branch, &onto);
 
     match initial {
-        RebaseResult::Conflicts { state, report } if !picks.is_empty() => {
-            apply_initial_rebase_picks(&repo, *state, report, &picks, is_open)
-        }
-        other => Ok(rebase_result_to_output(
-            other,
-            &set_id,
-            &target_branch,
-            &resolved_onto,
-        )),
+        RebaseResult::Conflicts { state, report } if !picks.is_empty() => apply_initial_picks(
+            &repo,
+            *state,
+            report,
+            &picks,
+            |s| &s.conflicts,
+            || drop(repo.rebase_abort(&is_open)),
+            || repo.rebase_continue(Some(&picks), &is_open).map(to_out),
+            |k, p| repo.rebase_pick(k, p),
+            rebase_conflicts_output,
+        ),
+        other => Ok(to_out(other)),
     }
 }
 
@@ -266,111 +265,72 @@ pub fn rebase_continue(
     raw_picks: &[String],
 ) -> Result<RebaseOutput, CliError> {
     let picks = parse_picks(raw_picks)?;
-    let repo = open(cx, cwd)?;
-    let prior = repo.rebase_state()?;
-    let picks_opt = (!picks.is_empty()).then_some(&picks);
-    let result = repo
-        .rebase_continue(picks_opt, |path| cx.is_file_open(repo.daw(), path))
-        .map_err(|err| map_repo_error(&repo, err))?;
-    let (set_id, target_branch, onto_branch) = prior
-        .map(|s| (s.set_id, s.target_branch, s.onto_branch))
-        .unwrap_or_default();
-    Ok(rebase_result_to_output(
-        result,
-        &set_id,
-        &target_branch,
-        &onto_branch,
-    ))
+    run_repo_op(cx, cwd, |repo, is_open| {
+        let prior = repo.rebase_state()?;
+        let result = repo.rebase_continue((!picks.is_empty()).then_some(&picks), is_open)?;
+        let (set_id, target, onto) = prior
+            .map(|s| (s.set_id, s.target_branch, s.onto_branch))
+            .unwrap_or_default();
+        Ok(rebase_result_to_output(result, &set_id, &target, &onto))
+    })
 }
 
 /// Aborts an in-progress rebase and restores the target branch ref, save log, and working file.
 pub fn rebase_abort(cx: &Context, cwd: &Path) -> Result<RebaseOutput, CliError> {
-    let repo = open(cx, cwd)?;
-    let prior = repo.rebase_state()?;
-    let head = repo
-        .rebase_abort(|path| cx.is_file_open(repo.daw(), path))
-        .map_err(|err| map_repo_error(&repo, err))?;
-    let (set_id, target_branch, onto_branch) = prior
-        .map(|s| (s.set_id, s.target_branch, s.onto_branch))
-        .unwrap_or_default();
-    Ok(RebaseOutput::Aborted {
-        set_id,
-        target_branch,
-        onto_branch,
-        head: head.to_string(),
+    run_repo_op(cx, cwd, |repo, is_open| {
+        let prior = repo.rebase_state()?;
+        let head = repo.rebase_abort(is_open)?;
+        let (set_id, target_branch, onto_branch) = prior
+            .map(|s| (s.set_id, s.target_branch, s.onto_branch))
+            .unwrap_or_default();
+        Ok(RebaseOutput::Aborted {
+            set_id,
+            target_branch,
+            onto_branch,
+            head: head.to_string(),
+        })
     })
 }
 
-fn apply_initial_merge_picks(
-    repo: &Repo,
-    mut state: MergeState,
-    report: MergeReport,
-    picks: &BTreeMap<String, TrackPick>,
-    is_open: impl Fn(&Path) -> bool,
-) -> Result<MergeOutput, CliError> {
-    for key in picks.keys() {
-        if !state.conflicts.iter().any(|c| c.key == *key) {
-            let _ = repo.merge_abort(&is_open);
-            return Err(RepoError::UnknownConflictKey(key.clone()).into());
-        }
-    }
-    let all_covered = state.conflicts.iter().all(|c| picks.contains_key(&c.key));
-    if all_covered {
-        let set_id = state.set_id.clone();
-        let target_branch = state.target_branch.clone();
-        let source_branch = state.source_branch.clone();
-        let result = repo
-            .merge_continue(Some(picks), is_open)
-            .map_err(|err| map_repo_error(repo, err))?;
-        return Ok(merge_result_to_output(
-            result,
-            &set_id,
-            &target_branch,
-            &source_branch,
-        ));
-    }
-    for (key, pick) in picks {
-        state = repo
-            .merge_pick(key, *pick)
-            .map_err(|err| map_repo_error(repo, err))?;
-    }
-    Ok(merge_conflicts_output(state, report))
+fn is_open_in_daw<'a>(cx: &'a Context, repo: &'a Repo) -> impl Fn(&Path) -> bool + 'a {
+    move |path: &Path| cx.is_file_open(repo.daw(), path)
 }
 
-fn apply_initial_rebase_picks(
+fn run_repo_op<T>(
+    cx: &Context,
+    cwd: &Path,
+    op: impl FnOnce(&Repo, &dyn Fn(&Path) -> bool) -> Result<T, RepoError>,
+) -> Result<T, CliError> {
+    let repo = open(cx, cwd)?;
+    let is_open = is_open_in_daw(cx, &repo);
+    op(&repo, &is_open).map_err(|err| map_repo_error(&repo, err))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_initial_picks<S, O>(
     repo: &Repo,
-    mut state: RebaseState,
+    mut state: S,
     report: MergeReport,
     picks: &BTreeMap<String, TrackPick>,
-    is_open: impl Fn(&Path) -> bool,
-) -> Result<RebaseOutput, CliError> {
+    conflicts: impl Fn(&S) -> &[TrackConflict],
+    abort: impl FnOnce(),
+    continue_op: impl FnOnce() -> Result<O, RepoError>,
+    mut pick_one: impl FnMut(&str, TrackPick) -> Result<S, RepoError>,
+    conflicts_output: impl FnOnce(S, MergeReport) -> O,
+) -> Result<O, CliError> {
     for key in picks.keys() {
-        if !state.conflicts.iter().any(|c| c.key == *key) {
-            let _ = repo.rebase_abort(&is_open);
+        if !conflicts(&state).iter().any(|c| c.key == *key) {
+            abort();
             return Err(RepoError::UnknownConflictKey(key.clone()).into());
         }
     }
-    let all_covered = state.conflicts.iter().all(|c| picks.contains_key(&c.key));
-    if all_covered {
-        let set_id = state.set_id.clone();
-        let target_branch = state.target_branch.clone();
-        let onto_branch = state.onto_branch.clone();
-        let result = repo
-            .rebase_continue(Some(picks), is_open)
-            .map_err(|err| map_repo_error(repo, err))?;
-        return Ok(rebase_result_to_output(
-            result,
-            &set_id,
-            &target_branch,
-            &onto_branch,
-        ));
+    if conflicts(&state).iter().all(|c| picks.contains_key(&c.key)) {
+        return continue_op().map_err(|err| map_repo_error(repo, err));
     }
     for (key, pick) in picks {
-        state = repo
-            .rebase_pick(key, *pick)
-            .map_err(|err| map_repo_error(repo, err))?;
+        state = pick_one(key, *pick).map_err(|err| map_repo_error(repo, err))?;
     }
-    Ok(rebase_conflicts_output(state, report))
+    Ok(conflicts_output(state, report))
 }
 
 fn merge_result_to_output(
@@ -480,55 +440,28 @@ fn rebase_conflicts_output(state: RebaseState, report: MergeReport) -> RebaseOut
     }))
 }
 
-/// Resolves `(set_id, target_branch, source_branch)` for `dit merge <source> [--set <set>]`.
-///
-/// - When `--set` is passed, the named working file determines both the set and the target branch
-///   (e.g. `Song.als` -> `main`, `Song @alt.als` -> `alt`).
-/// - Otherwise, `<source>` locates the set; when `<source>` is not `main`, the target defaults to
-///   `main`; when `<source>` is `main`, the target is the set's other branch (most recently saved
-///   if multiple non-`main` branches exist).
-fn resolve_merge_targets(
+/// Resolves `(set_id, target_branch, other_branch)` for `dit merge` (`default_target_to_main = true`)
+/// and `dit rebase` (`default_target_to_main = false`).
+fn resolve_op_targets(
     cx: &mut Context,
     repo: &Repo,
     set: Option<&str>,
-    source_branch: &str,
+    other_branch: &str,
+    default_target_to_main: bool,
 ) -> Result<(String, String, String), CliError> {
     if let Some(set_name) = set {
         let wf = resolve(&working_files(repo)?, set_name)?;
-        let stored_source = resolve_branch_on_set(repo, &wf.set_id, source_branch)?;
-        return Ok((wf.set_id, wf.branch, stored_source));
+        let stored_other = resolve_branch_on_set(repo, &wf.set_id, other_branch)?;
+        return Ok((wf.set_id, wf.branch, stored_other));
     }
 
-    let (set_id, stored_source) = resolve_set_and_branch(cx, repo, None, source_branch)?;
-    let target_branch = if !stored_source.eq_ignore_ascii_case("main") {
+    let (set_id, stored_other) = resolve_set_and_branch(cx, repo, None, other_branch)?;
+    let target_branch = if default_target_to_main && !stored_other.eq_ignore_ascii_case("main") {
         "main".to_string()
     } else {
-        pick_other_branch(repo, &set_id, &stored_source)?
+        pick_other_branch(repo, &set_id, &stored_other)?
     };
-    Ok((set_id, target_branch, stored_source))
-}
-
-/// Resolves `(set_id, target_branch, onto_branch)` for `dit rebase <onto> [--set <set>]`.
-///
-/// - When `--set` is passed, the named working file determines both the set and the target branch
-///   being rebased (e.g. `Song @feat.als` -> rebases `feat` onto `<onto>`).
-/// - Otherwise, `<onto>` locates the set and the target branch is the set's other branch (most
-///   recently saved if multiple branches exist besides `<onto>`).
-fn resolve_rebase_targets(
-    cx: &mut Context,
-    repo: &Repo,
-    set: Option<&str>,
-    onto_branch: &str,
-) -> Result<(String, String, String), CliError> {
-    if let Some(set_name) = set {
-        let wf = resolve(&working_files(repo)?, set_name)?;
-        let stored_onto = resolve_branch_on_set(repo, &wf.set_id, onto_branch)?;
-        return Ok((wf.set_id, wf.branch, stored_onto));
-    }
-
-    let (set_id, stored_onto) = resolve_set_and_branch(cx, repo, None, onto_branch)?;
-    let target_branch = pick_other_branch(repo, &set_id, &stored_onto)?;
-    Ok((set_id, target_branch, stored_onto))
+    Ok((set_id, target_branch, stored_other))
 }
 
 fn resolve_branch_on_set(repo: &Repo, set_id: &str, branch: &str) -> Result<String, CliError> {
