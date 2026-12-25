@@ -7,7 +7,7 @@ use super::{
     Batching, BranchPush, LineageBatch, PushError, PushProgress, Run, SamplesPush, Shared,
     branch_state, commit_item, lineage_of, record_branch_push, send_run,
 };
-use crate::repo::{HistoryEntry, MAIN_BRANCH, PushedSet, Repo, RepoError};
+use crate::repo::{HistoryEntry, HistoryWalk, MAIN_BRANCH, PushedSet, Repo, RepoError};
 use crate::store::ObjectId;
 
 pub(super) fn branch_order(repo: &Repo, set_id: &str) -> Result<Vec<String>, PushError> {
@@ -142,7 +142,8 @@ pub(super) fn ensure_commit_pushed(
         return Ok(());
     }
 
-    let target_commit = repo.read_commit(&target_id)?;
+    let mut walk = HistoryWalk::default();
+    let target_commit = walk.read_commit(repo, &target_id)?.clone();
     let target_branch = target_commit.branch.clone();
     let recorded = pushed
         .branches
@@ -157,14 +158,15 @@ pub(super) fn ensure_commit_pushed(
         if Some(id) == recorded || !seen_chain.insert(id) {
             break;
         }
-        let commit = repo.read_commit(&id)?;
+        let commit = walk.read_commit(repo, &id)?.clone();
         if commit.branch != target_branch {
             fork_parent = Some(id);
             break;
         }
         current = commit.parent;
-        chain.push(repo.history_entry_for(id, commit)?);
+        chain.push(repo.history_entry_with_walk(id, commit, &mut walk)?);
     }
+    drop(walk);
     chain.reverse();
 
     if let Some(fork_id) = fork_parent

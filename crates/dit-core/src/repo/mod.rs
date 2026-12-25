@@ -44,7 +44,11 @@ pub use branch::{BranchInfo, DeletedBranch, RenamedBranch};
 pub use checkout::branch_file_name;
 #[cfg(feature = "remote")]
 pub(crate) use checkout::{write_new_file, write_new_file_with};
+#[cfg(feature = "remote")]
+pub(crate) use commit::HistoryWalk;
 pub use commit::{Commit, CommitKind, HistoryEntry};
+#[cfg(test)]
+pub(crate) use commit::{commit_read_count, reset_commit_read_count};
 pub use import::{BROUGHT_IN, ImportReport, SetOutcome};
 pub use layout::{PushSamples, RemoteBinding, RemoteTarget};
 #[cfg(feature = "remote")]
@@ -55,6 +59,8 @@ pub use rebase::{RebaseResult, RebaseState};
 pub use refs::{BRANCH_NAME_MAX, check_branch_name};
 #[cfg(feature = "remote")]
 pub(crate) use refs::{MAIN_BRANCH, check_set_id};
+#[cfg(test)]
+pub(crate) use refs::{log_read_count, reset_log_read_count};
 pub use rename::{RenamedSet, set_similarity};
 pub use save::Save;
 #[cfg(feature = "remote")]
