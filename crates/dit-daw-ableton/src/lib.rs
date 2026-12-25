@@ -20,6 +20,7 @@ mod parse;
 mod project;
 mod script;
 mod split;
+mod xml_scan;
 
 pub struct Ableton;
 
