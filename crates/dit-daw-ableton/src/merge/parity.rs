@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 use dit_core::{DawError, LeafKind, Part, PartKind, Tree};
 
 use super::xml::{
-    BLOB_TAGS, ROUTING_PARENT_TAGS, ROUTING_TRACK_RE, ScanEvent, apply_edits, attr_span,
-    is_pointee_def_tag, scan_xml_tags,
+    ROUTING_PARENT_TAGS, ROUTING_TRACK_RE, ScanEvent, XmlStack, apply_edits, attr_span,
+    is_pointee_def_tag,
 };
 
 /// Reconciles any surviving track that references a deleted `GroupTrack` via `<TrackGroupId>` or
@@ -39,72 +39,52 @@ pub(crate) fn reconcile_deleted_groups_and_routing(tree: &mut Tree) -> Result<()
         }
         let own_id = part.id.as_deref().and_then(|s| s.parse::<i64>().ok());
         let mut orphaned_group = false;
-        let mut stack: Vec<String> = Vec::new();
+        let mut stack = XmlStack::new();
 
         for leaf in &mut part.leaves {
             if leaf.kind == LeafKind::Blob {
                 continue;
             }
             let mut edits: Vec<(usize, usize, String)> = Vec::new();
-            scan_xml_tags(&leaf.bytes, |ev| {
-                match ev {
-                    ScanEvent::Open {
-                        name,
-                        attrs,
-                        self_closing,
-                        ..
-                    } => {
-                        let in_blob = stack.iter().any(|tag| BLOB_TAGS.contains(&tag.as_str()));
-                        if !in_blob {
-                            let parent = stack.last().map(String::as_str);
+            stack.scan_leaf(&leaf.bytes, |stack, ev| {
+                if let ScanEvent::Open { name, attrs, .. } = ev {
+                    let parent = stack.parent();
 
-                            if stack.len() == 1
-                                && name == "TrackGroupId"
-                                && let Some(span) = attr_span(&attrs, "Value")
-                                && let Ok(gid) = span.value.parse::<i64>()
-                                && gid >= 0
-                                && !group_ids.contains(&gid)
-                            {
-                                orphaned_group = true;
-                                edits.push((span.val_start, span.val_end, "-1".to_owned()));
-                            }
-
-                            if orphaned_group
-                                && name == "Target"
-                                && parent == Some("AudioOutputRouting")
-                                && let Some(span) = attr_span(&attrs, "Value")
-                                && span.value == "AudioOut/GroupTrack"
-                            {
-                                edits.push((
-                                    span.val_start,
-                                    span.val_end,
-                                    "AudioOut/Master".to_owned(),
-                                ));
-                            }
-
-                            if name == "Target"
-                                && parent.is_some_and(|p| ROUTING_PARENT_TAGS.contains(&p))
-                                && let Some(span) = attr_span(&attrs, "Value")
-                                && let Some(caps) = ROUTING_TRACK_RE.captures(&span.value)
-                                && let Ok(target_tid) = caps[2].parse::<i64>()
-                                && (!track_ids.contains(&target_tid) || Some(target_tid) == own_id)
-                            {
-                                let fallback = match &caps[1] {
-                                    "AudioOut" => "AudioOut/Master",
-                                    "AudioIn" => "AudioIn/None",
-                                    "MidiOut" => "MidiOut/None",
-                                    "MidiIn" => "MidiIn/None",
-                                    _ => "AudioIn/None",
-                                };
-                                edits.push((span.val_start, span.val_end, fallback.to_owned()));
-                            }
-                        }
-                        if !self_closing {
-                            stack.push(name);
-                        }
+                    if stack.depth() == 1
+                        && name == "TrackGroupId"
+                        && let Some(span) = attr_span(attrs, "Value")
+                        && let Ok(gid) = span.value.parse::<i64>()
+                        && gid >= 0
+                        && !group_ids.contains(&gid)
+                    {
+                        orphaned_group = true;
+                        edits.push((span.val_start, span.val_end, "-1".to_owned()));
                     }
-                    ScanEvent::Close { .. } => {
-                        stack.pop();
+
+                    if orphaned_group
+                        && name == "Target"
+                        && parent == Some("AudioOutputRouting")
+                        && let Some(span) = attr_span(attrs, "Value")
+                        && span.value == "AudioOut/GroupTrack"
+                    {
+                        edits.push((span.val_start, span.val_end, "AudioOut/Master".to_owned()));
+                    }
+
+                    if name == "Target"
+                        && parent.is_some_and(|p| ROUTING_PARENT_TAGS.contains(&p))
+                        && let Some(span) = attr_span(attrs, "Value")
+                        && let Some(caps) = ROUTING_TRACK_RE.captures(&span.value)
+                        && let Ok(target_tid) = caps[2].parse::<i64>()
+                        && (!track_ids.contains(&target_tid) || Some(target_tid) == own_id)
+                    {
+                        let fallback = match &caps[1] {
+                            "AudioOut" => "AudioOut/Master",
+                            "AudioIn" => "AudioIn/None",
+                            "MidiOut" => "MidiOut/None",
+                            "MidiIn" => "MidiIn/None",
+                            _ => "AudioIn/None",
+                        };
+                        edits.push((span.val_start, span.val_end, fallback.to_owned()));
                     }
                 }
                 Ok(())
@@ -165,7 +145,7 @@ fn reconcile_sends_pre(
     target_returns: usize,
     removed_ours_return_indices: &[usize],
 ) -> Result<(), DawError> {
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack = XmlStack::new();
     for part in &mut tree.parts {
         if part.kind != PartKind::Gap {
             continue;
@@ -178,7 +158,7 @@ fn reconcile_sends_pre(
             let mut bool_values: Vec<String> = Vec::new();
             let mut in_sends_pre = false;
 
-            scan_xml_tags(&leaf.bytes, |ev| {
+            stack.scan_leaf(&leaf.bytes, |stack, ev| {
                 match ev {
                     ScanEvent::Open {
                         name,
@@ -187,26 +167,21 @@ fn reconcile_sends_pre(
                         start,
                         end,
                     } => {
-                        if name == "SendsPre" && stack.last().map(String::as_str) == Some("LiveSet")
-                        {
-                            sends_pre_span = Some((start, end, self_closing));
-                            if !self_closing {
+                        if name == "SendsPre" && stack.parent() == Some("LiveSet") {
+                            sends_pre_span = Some((*start, *end, *self_closing));
+                            if !*self_closing {
                                 in_sends_pre = true;
                             }
                         } else if in_sends_pre && name == "SendPreBool" {
-                            let val = attr_span(&attrs, "Value")
+                            let val = attr_span(attrs, "Value")
                                 .map_or_else(|| "false".to_owned(), |a| a.value.clone());
                             bool_values.push(val);
                         }
-                        if !self_closing {
-                            stack.push(name);
-                        }
                     }
                     ScanEvent::Close { name, end, .. } => {
-                        stack.pop();
                         if in_sends_pre && name == "SendsPre" {
                             if let Some((open_start, _, _)) = sends_pre_span {
-                                sends_pre_span = Some((open_start, end, false));
+                                sends_pre_span = Some((open_start, *end, false));
                             }
                             in_sends_pre = false;
                         }
@@ -290,7 +265,7 @@ fn reconcile_track_sends(
     next_pointee_id: &mut i64,
 ) -> Result<(), DawError> {
     let mut removed_pointees: HashSet<i64> = HashSet::new();
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack = XmlStack::new();
     let mut modified_leaf = false;
 
     for leaf in &mut part.leaves {
@@ -302,7 +277,7 @@ fn reconcile_track_sends(
         let mut holders: Vec<SendHolderSpan> = Vec::new();
         let mut active_holder: Option<SendHolderSpan> = None;
 
-        scan_xml_tags(&leaf.bytes, |ev| {
+        stack.scan_leaf(&leaf.bytes, |stack, ev| {
             match ev {
                 ScanEvent::Open {
                     name,
@@ -311,69 +286,52 @@ fn reconcile_track_sends(
                     start,
                     end,
                 } => {
-                    let in_blob = stack.iter().any(|tag| BLOB_TAGS.contains(&tag.as_str()));
-                    if !in_blob {
-                        let parent = stack.last().map(String::as_str);
-                        let grand_parent = stack
-                            .len()
-                            .checked_sub(2)
-                            .and_then(|i| stack.get(i))
-                            .map(String::as_str);
+                    let parent = stack.parent();
+                    let grand_parent = stack.grand_parent();
 
-                        if name == "Sends"
-                            && parent == Some("Mixer")
-                            && grand_parent == Some("DeviceChain")
-                            && sends_open.is_none()
-                        {
-                            sends_open = Some((start, end, self_closing));
-                        } else if name == "TrackSendHolder"
-                            && parent == Some("Sends")
-                            && grand_parent == Some("Mixer")
-                        {
-                            let id_span = attr_span(&attrs, "Id");
-                            let holder = SendHolderSpan {
-                                start,
-                                end,
-                                id_val_start: id_span.map(|a| a.val_start),
-                                id_val_end: id_span.map(|a| a.val_end),
-                                pointees: Vec::new(),
-                            };
-                            if self_closing {
-                                holders.push(holder);
-                            } else {
-                                active_holder = Some(holder);
-                            }
-                        } else if let Some(holder) = active_holder.as_mut()
-                            && is_pointee_def_tag(&name)
-                            && let Some(pid) =
-                                attr_span(&attrs, "Id").and_then(|a| a.value.parse::<i64>().ok())
-                        {
-                            holder.pointees.push(pid);
+                    if name == "Sends"
+                        && parent == Some("Mixer")
+                        && grand_parent == Some("DeviceChain")
+                        && sends_open.is_none()
+                    {
+                        sends_open = Some((*start, *end, *self_closing));
+                    } else if name == "TrackSendHolder"
+                        && parent == Some("Sends")
+                        && grand_parent == Some("Mixer")
+                    {
+                        let id_span = attr_span(attrs, "Id");
+                        let holder = SendHolderSpan {
+                            start: *start,
+                            end: *end,
+                            id_val_start: id_span.map(|a| a.val_start),
+                            id_val_end: id_span.map(|a| a.val_end),
+                            pointees: Vec::new(),
+                        };
+                        if *self_closing {
+                            holders.push(holder);
+                        } else {
+                            active_holder = Some(holder);
                         }
-                    }
-                    if !self_closing {
-                        stack.push(name);
+                    } else if let Some(holder) = active_holder.as_mut()
+                        && is_pointee_def_tag(name)
+                        && let Some(pid) =
+                            attr_span(attrs, "Id").and_then(|a| a.value.parse::<i64>().ok())
+                    {
+                        holder.pointees.push(pid);
                     }
                 }
                 ScanEvent::Close { name, start, end } => {
-                    let in_blob = stack
-                        .iter()
-                        .take(stack.len().saturating_sub(1))
-                        .any(|tag| BLOB_TAGS.contains(&tag.as_str()));
-                    stack.pop();
-                    if !in_blob {
-                        if name == "TrackSendHolder"
-                            && let Some(mut holder) = active_holder.take()
-                        {
-                            holder.end = end;
-                            holders.push(holder);
-                        } else if name == "Sends"
-                            && stack.last().map(String::as_str) == Some("Mixer")
-                            && sends_open.is_some()
-                            && sends_close_start.is_none()
-                        {
-                            sends_close_start = Some(start);
-                        }
+                    if name == "TrackSendHolder"
+                        && let Some(mut holder) = active_holder.take()
+                    {
+                        holder.end = *end;
+                        holders.push(holder);
+                    } else if name == "Sends"
+                        && stack.parent() == Some("Mixer")
+                        && sends_open.is_some()
+                        && sends_close_start.is_none()
+                    {
+                        sends_close_start = Some(*start);
                     }
                 }
             }
@@ -451,7 +409,7 @@ fn strip_dangling_envelopes(
     part: &mut Part,
     removed_pointees: &HashSet<i64>,
 ) -> Result<(), DawError> {
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack = XmlStack::new();
     for leaf in &mut part.leaves {
         if leaf.kind == LeafKind::Blob {
             continue;
@@ -460,7 +418,7 @@ fn strip_dangling_envelopes(
         let mut env_start: Option<usize> = None;
         let mut env_dangling = false;
 
-        scan_xml_tags(&leaf.bytes, |ev| {
+        stack.scan_leaf(&leaf.bytes, |stack, ev| {
             match ev {
                 ScanEvent::Open {
                     name,
@@ -469,37 +427,25 @@ fn strip_dangling_envelopes(
                     start,
                     ..
                 } => {
-                    let in_blob = stack.iter().any(|tag| BLOB_TAGS.contains(&tag.as_str()));
-                    if !in_blob {
-                        let parent = stack.last().map(String::as_str);
-                        if name == "AutomationEnvelope" && !self_closing {
-                            env_start = Some(start);
-                            env_dangling = false;
-                        } else if env_start.is_some()
-                            && name == "PointeeId"
-                            && parent == Some("EnvelopeTarget")
-                            && let Some(pid) =
-                                attr_span(&attrs, "Value").and_then(|a| a.value.parse::<i64>().ok())
-                            && removed_pointees.contains(&pid)
-                        {
-                            env_dangling = true;
-                        }
-                    }
-                    if !self_closing {
-                        stack.push(name);
+                    if name == "AutomationEnvelope" && !*self_closing {
+                        env_start = Some(*start);
+                        env_dangling = false;
+                    } else if env_start.is_some()
+                        && name == "PointeeId"
+                        && stack.parent() == Some("EnvelopeTarget")
+                        && let Some(pid) =
+                            attr_span(attrs, "Value").and_then(|a| a.value.parse::<i64>().ok())
+                        && removed_pointees.contains(&pid)
+                    {
+                        env_dangling = true;
                     }
                 }
                 ScanEvent::Close { name, end, .. } => {
-                    let in_blob = stack
-                        .iter()
-                        .take(stack.len().saturating_sub(1))
-                        .any(|tag| BLOB_TAGS.contains(&tag.as_str()));
-                    stack.pop();
-                    if !in_blob && name == "AutomationEnvelope" {
+                    if name == "AutomationEnvelope" {
                         if let Some(start) = env_start.take()
                             && env_dangling
                         {
-                            edits.push((start, end, String::new()));
+                            edits.push((start, *end, String::new()));
                         }
                         env_dangling = false;
                     }
@@ -565,7 +511,7 @@ pub(crate) fn reconcile_scenes_parity(tree: &mut Tree) -> Result<(), DawError> {
 
 fn count_scenes(tree: &Tree) -> Result<usize, DawError> {
     let mut count = 0usize;
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack = XmlStack::new();
     for part in &tree.parts {
         if part.kind != PartKind::Section || part.tag.as_deref() != Some("Scenes") {
             continue;
@@ -575,21 +521,12 @@ fn count_scenes(tree: &Tree) -> Result<usize, DawError> {
             if leaf.kind == LeafKind::Blob {
                 continue;
             }
-            scan_xml_tags(&leaf.bytes, |ev| {
-                match ev {
-                    ScanEvent::Open {
-                        name, self_closing, ..
-                    } => {
-                        if name == "Scene" && stack.last().map(String::as_str) == Some("Scenes") {
-                            count += 1;
-                        }
-                        if !self_closing {
-                            stack.push(name);
-                        }
-                    }
-                    ScanEvent::Close { .. } => {
-                        stack.pop();
-                    }
+            stack.scan_leaf(&leaf.bytes, |stack, ev| {
+                if let ScanEvent::Open { name, .. } = ev
+                    && name == "Scene"
+                    && stack.parent() == Some("Scenes")
+                {
+                    count += 1;
                 }
                 Ok(())
             })?;
@@ -628,7 +565,7 @@ fn reconcile_slot_container(
     target_scenes: usize,
     render_slot: fn(usize) -> String,
 ) -> Result<(), DawError> {
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack = XmlStack::new();
     for leaf in &mut part.leaves {
         if leaf.kind == LeafKind::Blob {
             continue;
@@ -638,7 +575,7 @@ fn reconcile_slot_container(
         let mut slot_spans: Vec<(usize, usize)> = Vec::new();
         let mut active_slot_start: Option<(usize, usize)> = None; // (depth, start)
 
-        scan_xml_tags(&leaf.bytes, |ev| {
+        stack.scan_leaf(&leaf.bytes, |stack, ev| {
             match ev {
                 ScanEvent::Open {
                     name,
@@ -647,51 +584,38 @@ fn reconcile_slot_container(
                     end,
                     ..
                 } => {
-                    let in_blob = stack.iter().any(|tag| BLOB_TAGS.contains(&tag.as_str()));
-                    if !in_blob {
-                        let parent = stack.last().map(String::as_str);
-                        if name == container_tag
-                            && parent == Some(expected_parent)
-                            && container_open.is_none()
-                        {
-                            container_open = Some((start, end, self_closing));
-                        } else if container_open.is_some()
-                            && container_close_start.is_none()
-                            && name == slot_tag
-                            && parent == Some(container_tag)
-                            && active_slot_start.is_none()
-                        {
-                            if self_closing {
-                                slot_spans.push((start, end));
-                            } else {
-                                active_slot_start = Some((stack.len(), start));
-                            }
+                    let parent = stack.parent();
+                    if name == container_tag
+                        && parent == Some(expected_parent)
+                        && container_open.is_none()
+                    {
+                        container_open = Some((*start, *end, *self_closing));
+                    } else if container_open.is_some()
+                        && container_close_start.is_none()
+                        && name == slot_tag
+                        && parent == Some(container_tag)
+                        && active_slot_start.is_none()
+                    {
+                        if *self_closing {
+                            slot_spans.push((*start, *end));
+                        } else {
+                            active_slot_start = Some((stack.depth(), *start));
                         }
-                    }
-                    if !self_closing {
-                        stack.push(name);
                     }
                 }
                 ScanEvent::Close { name, start, end } => {
-                    let in_blob = stack
-                        .iter()
-                        .take(stack.len().saturating_sub(1))
-                        .any(|tag| BLOB_TAGS.contains(&tag.as_str()));
-                    stack.pop();
-                    if !in_blob {
-                        if let Some((slot_depth, slot_start)) = active_slot_start
-                            && name == slot_tag
-                            && stack.len() == slot_depth
-                        {
-                            slot_spans.push((slot_start, end));
-                            active_slot_start = None;
-                        } else if name == container_tag
-                            && stack.last().map(String::as_str) == Some(expected_parent)
-                            && container_open.is_some()
-                            && container_close_start.is_none()
-                        {
-                            container_close_start = Some(start);
-                        }
+                    if let Some((slot_depth, slot_start)) = active_slot_start
+                        && name == slot_tag
+                        && stack.depth() == slot_depth
+                    {
+                        slot_spans.push((slot_start, *end));
+                        active_slot_start = None;
+                    } else if name == container_tag
+                        && stack.parent() == Some(expected_parent)
+                        && container_open.is_some()
+                        && container_close_start.is_none()
+                    {
+                        container_close_start = Some(*start);
                     }
                 }
             }

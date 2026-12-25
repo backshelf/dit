@@ -176,6 +176,27 @@ impl fmt::Debug for Token {
     }
 }
 
+/// Builds the default HTTP agent used by dit clients: Rustls with the platform
+/// certificate verifier, no automatic redirects, and standard connect/request timeouts.
+pub fn default_http_agent() -> Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(Arc::new(super::tls_provider()))
+        .build();
+    Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        // A redirect would replay the request without the token, which reads as a sign-out; it is reported
+        // instead, naming where the instance lives.
+        .max_redirects(0)
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .build()
+        .new_agent()
+}
+
 /// Sends requests to one instance as one machine. `https` certificates verify against the system trust store only.
 pub struct Client {
     agent: Agent,
@@ -186,24 +207,8 @@ pub struct Client {
 
 impl Client {
     pub fn new(instance: Instance, machine: String) -> Self {
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(Arc::new(super::tls_provider()))
-            .build();
-        let agent = Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            // A redirect would replay the request without the token, which reads as a sign-out; it is reported
-            // instead, naming where the instance lives.
-            .max_redirects(0)
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .timeout_resolve(Some(CONNECT_TIMEOUT))
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .build()
-            .new_agent();
         Client {
-            agent,
+            agent: default_http_agent(),
             instance,
             machine,
             machine_id: None,

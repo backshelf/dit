@@ -118,7 +118,7 @@ pub fn add(cx: &Context, cwd: &Path, path: &Path) -> Result<RemoteAddedResult, C
     let raw = path.to_string_lossy();
     if raw.starts_with("http://") || raw.starts_with("https://") {
         return Err(CliError(
-            "Pass a filesystem path to `dit remote add <path>`. For an HTTP hub, run `dit login <url>` and `dit push`.".to_string(),
+            "Pass a filesystem path to `dit remote add <path>`. For an HTTP hub, run `dit login <url>`, then bind this repo with your hub integration or clone an existing hub repo with `dit clone`.".to_string(),
         ));
     }
     let repo = open(cx, cwd)?;

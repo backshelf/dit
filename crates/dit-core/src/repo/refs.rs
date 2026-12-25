@@ -15,6 +15,21 @@ use super::layout::{LOGS_DIR, REFS_DIR, REMOTE_REFS_DIR};
 use super::{Repo, RepoError, io_error};
 use crate::store::ObjectId;
 
+#[cfg(test)]
+thread_local! {
+    static LOG_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_log_read_count() {
+    LOG_READ_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn log_read_count() -> usize {
+    LOG_READ_COUNT.with(std::cell::Cell::get)
+}
+
 pub(super) const SETS_FILE: &str = "sets.toml";
 
 /// The branch every set starts on; its working file is the set's own.
@@ -174,6 +189,8 @@ impl Repo {
 
     /// The save ids of a branch in recording order.
     pub fn log(&self, set_id: &str, branch: &str) -> Result<Vec<ObjectId>, RepoError> {
+        #[cfg(test)]
+        LOG_READ_COUNT.with(|count| count.set(count.get() + 1));
         let path = self.log_path(set_id, branch)?;
         let Some(text) = read_optional(&path)? else {
             return Ok(Vec::new());

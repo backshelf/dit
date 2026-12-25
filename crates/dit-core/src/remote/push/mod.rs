@@ -152,7 +152,10 @@ pub enum PushError {
         bound: String,
         moved_to: Option<String>,
     },
-    #[error("You're in several projects ({}). Run dit push --project <name>.", .0.join(", "))]
+    #[error(
+        "You're in several projects ({}). Specify a project with --project <name> via your hub integration (for example, dit <hub> push --project <name>).",
+        .0.join(", ")
+    )]
     SeveralProjects(Vec<String>),
     #[error("You have no projects on {host}.")]
     NoProjects { host: String },
@@ -160,7 +163,9 @@ pub enum PushError {
     NoSuchProject { name: String, host: String },
     #[error("This repo has no set {0}.")]
     NoSuchSet(String),
-    #[error("This repo has not been pushed yet. Run dit push first.")]
+    #[error(
+        "This repo is not bound to a remote. Run dit remote add <path> or bind it with a hub integration first."
+    )]
     NotBound,
     /// A branch checked out from a commit of `fork`, which cannot be pushed before it: `fork` is not a branch of the
     /// set any more, or it was itself checked out from `branch`.

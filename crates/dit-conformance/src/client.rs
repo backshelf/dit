@@ -4,26 +4,17 @@
 //! `docs/protocol.md`, sending `X-Dit-Protocol-Version: 1`,
 //! `Authorization: Bearer <token>`, `X-Device-Name`, and `X-Machine-Id`.
 
-use std::sync::Arc;
-use std::time::Duration;
-
-use dit_core::remote::{Instance, tls_provider};
+use dit_core::remote::{Instance, default_http_agent};
+pub use dit_core::remote::{PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, encode_uri_component};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 
 /// Error code returned by Wave 0 hubs when `X-Machine-Id` has not yet been registered.
 const NOT_REGISTERED_CODE: &str = "machine_not_registered";
 
-/// Protocol version advertised by `dit-conformance`.
-pub const PROTOCOL_VERSION: &str = "1";
-
-const PROTOCOL_VERSION_HEADER: &str = "X-Dit-Protocol-Version";
 const DEVICE_NAME_HEADER: &str = "X-Device-Name";
 const MACHINE_ID_HEADER: &str = "X-Machine-Id";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Structured error body expected from conforming hubs on non-2xx responses.
@@ -125,23 +116,8 @@ impl HubClient {
             format!("/{trimmed_prefix}")
         };
 
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(Arc::new(tls_provider()))
-            .build();
-        let agent = Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .timeout_resolve(Some(CONNECT_TIMEOUT))
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .build()
-            .new_agent();
-
         Ok(Self {
-            agent,
+            agent: default_http_agent(),
             origin: instance.url().to_string(),
             api_prefix: normalized_prefix,
             token,
@@ -192,6 +168,19 @@ impl HubClient {
         Ok(raw)
     }
 
+    /// Attaches standard authenticated hub headers with an explicit protocol version.
+    fn attach_auth_headers<B>(
+        &self,
+        builder: ureq::RequestBuilder<B>,
+        protocol_version: &str,
+    ) -> ureq::RequestBuilder<B> {
+        builder
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header(PROTOCOL_VERSION_HEADER, protocol_version)
+            .header(DEVICE_NAME_HEADER, &self.machine_name)
+            .header(MACHINE_ID_HEADER, &self.machine_id)
+    }
+
     /// Sends an authenticated GET with an explicit `X-Dit-Protocol-Version` header
     /// (used to verify unsupported protocol versions are rejected with 426/400).
     pub fn get_with_protocol_version(
@@ -200,12 +189,7 @@ impl HubClient {
         version: &str,
     ) -> Result<RawResponse, String> {
         let response = self
-            .agent
-            .get(self.url(path))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(PROTOCOL_VERSION_HEADER, version)
-            .header(DEVICE_NAME_HEADER, &self.machine_name)
-            .header(MACHINE_ID_HEADER, &self.machine_id)
+            .attach_auth_headers(self.agent.get(self.url(path)), version)
             .call()
             .map_err(|err| format!("GET {path} (protocol {version}): {err}"))?;
         let raw = read_raw(response)?;
@@ -216,12 +200,7 @@ impl HubClient {
     /// GET against a host-specific `/api` route (e.g. `/me/projects`).
     pub fn get_host(&self, path: &str) -> Result<RawResponse, String> {
         let response = self
-            .agent
-            .get(self.host_url(path))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION)
-            .header(DEVICE_NAME_HEADER, &self.machine_name)
-            .header(MACHINE_ID_HEADER, &self.machine_id)
+            .attach_auth_headers(self.agent.get(self.host_url(path)), PROTOCOL_VERSION)
             .call()
             .map_err(|err| format!("GET /api{path}: {err}"))?;
         let raw = read_raw(response)?;
@@ -237,19 +216,14 @@ impl HubClient {
     ) -> Result<RawResponse, String> {
         let bytes =
             serde_json::to_vec(body).map_err(|err| format!("serialize POST /api{path}: {err}"))?;
-        let response = self
-            .agent
-            .post(self.host_url(path))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION)
-            .header(DEVICE_NAME_HEADER, &self.machine_name)
-            .header(MACHINE_ID_HEADER, &self.machine_id)
-            .header("Content-Type", "application/json")
-            .send(&bytes)
-            .map_err(|err| format!("POST /api{path}: {err}"))?;
-        let raw = read_raw(response)?;
-        raw.check_protocol_header(false)?;
-        Ok(raw)
+        self.send_once(
+            "POST",
+            &format!("/api{path}"),
+            "application/json",
+            &bytes,
+            self.agent.post(self.host_url(path)),
+            false,
+        )
     }
 
     /// PUT JSON against a host-specific `/api` route (e.g. `/machines/:id`).
@@ -260,19 +234,14 @@ impl HubClient {
     ) -> Result<RawResponse, String> {
         let bytes =
             serde_json::to_vec(body).map_err(|err| format!("serialize PUT /api{path}: {err}"))?;
-        let response = self
-            .agent
-            .put(self.host_url(path))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION)
-            .header(DEVICE_NAME_HEADER, &self.machine_name)
-            .header(MACHINE_ID_HEADER, &self.machine_id)
-            .header("Content-Type", "application/json")
-            .send(&bytes)
-            .map_err(|err| format!("PUT /api{path}: {err}"))?;
-        let raw = read_raw(response)?;
-        raw.check_protocol_header(false)?;
-        Ok(raw)
+        self.send_once(
+            "PUT",
+            &format!("/api{path}"),
+            "application/json",
+            &bytes,
+            self.agent.put(self.host_url(path)),
+            false,
+        )
     }
 
     pub fn get(&self, path: &str) -> Result<RawResponse, String> {
@@ -293,6 +262,7 @@ impl HubClient {
                 "application/json",
                 &bytes,
                 self.agent.post(self.url(path)),
+                true,
             )
         })
     }
@@ -307,6 +277,7 @@ impl HubClient {
                 "application/json",
                 &bytes,
                 self.agent.patch(self.url(path)),
+                true,
             )
         })
     }
@@ -319,18 +290,14 @@ impl HubClient {
                 "application/octet-stream",
                 bytes,
                 self.agent.post(self.url(path)),
+                true,
             )
         })
     }
 
     fn get_once(&self, path: &str) -> Result<RawResponse, String> {
         let response = self
-            .agent
-            .get(self.url(path))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION)
-            .header(DEVICE_NAME_HEADER, &self.machine_name)
-            .header(MACHINE_ID_HEADER, &self.machine_id)
+            .attach_auth_headers(self.agent.get(self.url(path)), PROTOCOL_VERSION)
             .call()
             .map_err(|err| format!("GET {path}: {err}"))?;
         let raw = read_raw(response)?;
@@ -340,12 +307,7 @@ impl HubClient {
 
     fn delete_once(&self, path: &str) -> Result<RawResponse, String> {
         let response = self
-            .agent
-            .delete(self.url(path))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION)
-            .header(DEVICE_NAME_HEADER, &self.machine_name)
-            .header(MACHINE_ID_HEADER, &self.machine_id)
+            .attach_auth_headers(self.agent.delete(self.url(path)), PROTOCOL_VERSION)
             .call()
             .map_err(|err| format!("DELETE {path}: {err}"))?;
         let raw = read_raw(response)?;
@@ -360,17 +322,15 @@ impl HubClient {
         content_type: &str,
         bytes: &[u8],
         builder: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        require_protocol_header: bool,
     ) -> Result<RawResponse, String> {
-        let response = builder
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION)
-            .header(DEVICE_NAME_HEADER, &self.machine_name)
-            .header(MACHINE_ID_HEADER, &self.machine_id)
+        let response = self
+            .attach_auth_headers(builder, PROTOCOL_VERSION)
             .header("Content-Type", content_type)
             .send(bytes)
             .map_err(|err| format!("{method} {path}: {err}"))?;
         let raw = read_raw(response)?;
-        raw.check_protocol_header(true)?;
+        raw.check_protocol_header(require_protocol_header)?;
         Ok(raw)
     }
 
@@ -456,20 +416,6 @@ fn read_raw(mut response: ureq::http::Response<Body>) -> Result<RawResponse, Str
         protocol_version,
         body,
     })
-}
-
-/// Percent-encodes a single URL path segment (RFC 3986 unreserved characters stay literal).
-pub fn encode_uri_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// Generates a random 32-char lowercase hex identifier (16 random bytes).

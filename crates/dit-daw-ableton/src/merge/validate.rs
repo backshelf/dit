@@ -19,9 +19,10 @@ use dit_core::{DawError, join};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
+use crate::xml_scan::BLOB_TAGS;
+
 use super::xml::{
-    BLOB_TAGS, ROUTING_PARENT_TAGS, ROUTING_TRACK_RE, SECTION_TRACK_TAGS, TRACK_TAGS,
-    is_pointee_def_tag,
+    ROUTING_PARENT_TAGS, ROUTING_TRACK_RE, SECTION_TRACK_TAGS, TRACK_TAGS, is_pointee_def_tag,
 };
 
 fn quick_attr(e: &BytesStart<'_>, wanted: &str) -> Option<String> {

@@ -19,6 +19,7 @@ use dit_core::{
 };
 
 use crate::Ableton;
+use crate::xml_scan::find_bytes;
 
 use self::parity::{
     reconcile_deleted_groups_and_routing, reconcile_scenes_parity, reconcile_sends_parity,
@@ -28,7 +29,6 @@ use self::remap::{
     scan_parts_ids, update_next_pointee_id,
 };
 use self::validate::validate_merged_xml;
-use self::xml::find_bytes;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PartKey {

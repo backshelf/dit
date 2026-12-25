@@ -3200,3 +3200,105 @@ fn push_enforces_saves_and_sample_object_caps_per_batch_and_commit() {
     assert_eq!(expected_sample_objects.len(), 5);
     assert_eq!(*linked_samples.lock().unwrap(), expected_sample_objects);
 }
+
+#[test]
+fn ensure_commit_pushed_reads_prerequisite_branch_log_once() {
+    use crate::repo::{Commit, CommitKind, log_read_count, reset_log_read_count};
+
+    let (_root, repo) = repo();
+    save_main(&repo, &xml(1, 2, "base"));
+    let set = set_id(&repo);
+    let c1 = user_commit(&repo, &set, "main", "base");
+
+    let feat_file = repo.checkout_new_branch(&c1, "feature").unwrap();
+    let feat_commits = 20usize;
+    let mut last_feat = c1;
+    for i in 0..feat_commits {
+        write_set(&feat_file, &xml(1, 2, &format!("feat-{i}-a")));
+        repo.record_save(&feat_file).unwrap().unwrap();
+        write_set(&feat_file, &xml(1, 2, &format!("feat-{i}-b")));
+        repo.record_save(&feat_file).unwrap().unwrap();
+        last_feat = user_commit(&repo, &set, "feature", &format!("feat {i}"));
+    }
+
+    let merge_save = save_main(&repo, &xml(1, 2, "merged"));
+    let c1_commit = repo.read_commit(&c1).unwrap();
+    let merge_commit = Commit {
+        set_id: set.clone(),
+        branch: "main".into(),
+        save: merge_save,
+        parent: Some(c1),
+        merge_parent: Some(last_feat),
+        message: "Merge feature".into(),
+        author: "Ada".into(),
+        kind: CommitKind::User,
+        at: c1_commit.at + 10,
+    };
+    let merge_id = repo
+        .store()
+        .put(
+            ObjectKind::Commit,
+            &serde_json::to_vec(&merge_commit).unwrap(),
+        )
+        .unwrap();
+    repo.write_ref(&set, "main", &merge_id).unwrap();
+
+    // Delete `feature` from sets.toml so `push` only visits `feature` through
+    // `ensure_commit_pushed` when uploading `merge_id`'s prerequisite lineage.
+    repo.delete_branch(&set, "feature", true, |_| false)
+        .unwrap();
+    // Restore `feature`'s save log so `ensure_commit_pushed` exercises log reads
+    // across all 20 prerequisite commits.
+    let feat_log = repo.root().join(".dit/logs").join(&set).join("feature");
+    let mut log_lines = String::new();
+    let mut cursor = Some(last_feat);
+    let mut feat_saves = Vec::new();
+    while let Some(id) = cursor {
+        let c = repo.read_commit(&id).unwrap();
+        if c.branch != "feature" {
+            break;
+        }
+        feat_saves.push(c.save);
+        cursor = c.parent;
+    }
+    feat_saves.reverse();
+    for save in &feat_saves {
+        log_lines.push_str(&format!("{save}\n"));
+    }
+    std::fs::write(&feat_log, log_lines).unwrap();
+
+    let server = MockServer::route(move |request| match request.path_only() {
+        "/api/dit/v1/repos/3" => Reply::json(200, repo_state().1),
+        "/api/dit/v1/repos/3/saves" => {
+            let saves = request.json()["saves"].as_array().unwrap().len();
+            Reply::json(200, json!({ "saved": saves }).to_string())
+        }
+        "/api/dit/v1/repos/3/objects/missing" => {
+            Reply::json(200, json!({ "missing": [] }).to_string())
+        }
+        "/api/dit/v1/limits" => Reply::json(200, limits(1 << 20).1),
+        "/api/dit/v1/repos/3/commits" => {
+            let commits = request.json()["commits"].as_array().unwrap().len();
+            Reply::json(200, json!({ "inserted": commits }).to_string())
+        }
+        _ => Reply::json(200, json!({}).to_string()),
+    });
+    adopted(&repo, &server, &set);
+
+    reset_log_read_count();
+    let report = push(&repo, &remote_to(&server), &PushOptions::default()).unwrap();
+    let reads = log_read_count();
+
+    let feat_push = report
+        .branches
+        .iter()
+        .find(|b| b.branch == "feature")
+        .expect("prerequisite feature branch should be pushed");
+    assert_eq!(feat_push.commits, feat_commits);
+    // `main` reads its log in `history` (1) + `push_branch` (1), and
+    // `ensure_commit_pushed` reads `feature`'s log once (1) across all 20 commits.
+    assert!(
+        reads <= 4,
+        "expected O(1) log reads per branch during merge push, got {reads} for {feat_commits} prerequisite commits"
+    );
+}

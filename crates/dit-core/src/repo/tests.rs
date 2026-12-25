@@ -2503,3 +2503,336 @@ mod time_in_set {
         ));
     }
 }
+
+mod history_walk_cache {
+    use super::*;
+
+    #[test]
+    #[ignore = "release-mode benchmark; run with `cargo test -p dit-core --release bench_history_walk_500_commits_2000_saves -- --ignored --nocapture`"]
+    fn bench_history_walk_500_commits_2000_saves() {
+        use std::time::Instant;
+
+        let (_root, repo) = repo();
+        let file = set_path(&repo);
+        let commits = 500usize;
+        let saves_per_commit = 4usize;
+
+        let setup_start = Instant::now();
+        let mut set = None;
+        for c in 0..commits {
+            for s in 0..saves_per_commit {
+                let n = c * saves_per_commit + s;
+                write_set(&file, &xml(1, 2, &format!("save-{n}")));
+                repo.record_save(&file).unwrap().unwrap();
+            }
+            let current_set = set.get_or_insert_with(|| set_id(&repo));
+            user_commit(&repo, current_set, "main", &format!("commit-{c}"));
+        }
+        let set = set.unwrap();
+        let setup_elapsed = setup_start.elapsed();
+
+        let iterations = 5u32;
+        let mut history_total = Duration::ZERO;
+        for _ in 0..iterations {
+            let start = Instant::now();
+            let entries = repo.history(&set, "main").unwrap();
+            history_total += start.elapsed();
+            assert_eq!(entries.len(), commits);
+            assert_eq!(
+                entries.iter().map(|e| e.saves.len()).sum::<usize>(),
+                commits * saves_per_commit
+            );
+        }
+
+        let mut dag_total = Duration::ZERO;
+        for _ in 0..iterations {
+            let start = Instant::now();
+            let entries = repo.history_dag(&set, "main").unwrap();
+            dag_total += start.elapsed();
+            assert_eq!(entries.len(), commits);
+            assert_eq!(
+                entries.iter().map(|e| e.saves.len()).sum::<usize>(),
+                commits * saves_per_commit
+            );
+        }
+
+        eprintln!(
+            "bench_history_walk_500_commits_2000_saves: setup={setup_elapsed:?}, \
+             history avg={:?} (total={history_total:?} over {iterations} runs), \
+             history_dag avg={:?} (total={dag_total:?} over {iterations} runs)",
+            history_total / iterations,
+            dag_total / iterations,
+        );
+    }
+
+    /// Reference uncached single-commit entry builder matching the original
+    /// `Iterator::position` semantics, used to assert bit-for-bit parity.
+    fn reference_history_entry(repo: &Repo, id: ObjectId) -> HistoryEntry {
+        let commit = repo.read_commit(&id).unwrap();
+        let parent = commit
+            .parent
+            .map(|parent_id| repo.read_commit(&parent_id).unwrap());
+        let log = repo.log(&commit.set_id, &commit.branch).unwrap();
+        let saves = match log.iter().position(|save| *save == commit.save) {
+            Some(end) => {
+                let start = parent
+                    .as_ref()
+                    .and_then(|parent| log.iter().position(|save| *save == parent.save))
+                    .map_or(0, |at| (at + 1).min(end + 1));
+                log[start..=end]
+                    .iter()
+                    .map(|save| (*save, repo.read_save(save).unwrap()))
+                    .collect()
+            }
+            None => vec![(commit.save, repo.read_save(&commit.save).unwrap())],
+        };
+        HistoryEntry { id, commit, saves }
+    }
+
+    #[test]
+    fn history_walk_parity_on_duplicates_out_of_order_missing_forked_and_merge() {
+        let (_root, repo) = repo();
+        let file = set_path(&repo);
+
+        // Main branch: s0, s1 (c0), s2, s3 (c1), s4 (c2).
+        let s0 = save_main(&repo, &xml(1, 2, "m0"));
+        let s1 = save_main(&repo, &xml(1, 2, "m1"));
+        let set = set_id(&repo);
+        let c0 = user_commit(&repo, &set, "main", "c0");
+
+        let s2 = save_main(&repo, &xml(1, 2, "m2"));
+        let s3 = save_main(&repo, &xml(1, 2, "m3"));
+        let c1 = user_commit(&repo, &set, "main", "c1");
+
+        // Fork `feature` from c1 and record two commits on it.
+        let feat_file = repo.checkout_new_branch(&c1, "feature").unwrap();
+        write_set(&feat_file, &xml(1, 2, "f0"));
+        let fs0 = repo.record_save(&feat_file).unwrap().unwrap();
+        write_set(&feat_file, &xml(1, 2, "f1"));
+        let fs1 = repo.record_save(&feat_file).unwrap().unwrap();
+        let f0 = user_commit(&repo, &set, "feature", "f0");
+
+        write_set(&feat_file, &xml(1, 2, "f2"));
+        let fs2 = repo.record_save(&feat_file).unwrap().unwrap();
+        let f1 = user_commit(&repo, &set, "feature", "f1");
+
+        // Advance main and create a merge commit pulling in f1.
+        let s4 = save_main(&repo, &xml(1, 2, "m4"));
+        let c2 = user_commit(&repo, &set, "main", "c2");
+
+        let merge_save = save_main(&repo, &xml(1, 2, "merge"));
+        let c2_commit = repo.read_commit(&c2).unwrap();
+        let merge_commit = Commit {
+            set_id: set.clone(),
+            branch: "main".into(),
+            save: merge_save,
+            parent: Some(c2),
+            merge_parent: Some(f1),
+            message: "merge feature".into(),
+            author: "Ada".into(),
+            kind: CommitKind::User,
+            at: c2_commit.at + 10,
+        };
+        let merge_id = repo
+            .store()
+            .put(
+                crate::store::ObjectKind::Commit,
+                &serde_json::to_vec(&merge_commit).unwrap(),
+            )
+            .unwrap();
+        repo.write_ref(&set, "main", &merge_id).unwrap();
+
+        // 1. Duplicate save IDs in main's log: repeat s1 after s2 so first-occurrence
+        //    matching must still anchor c0 at index 1 and c1 starting at index 2.
+        let main_log = repo.root().join(".dit/logs").join(&set).join("main");
+        fs::write(
+            &main_log,
+            format!("{s0}\n{s1}\n{s2}\n{s1}\n{s3}\n{s4}\n{merge_save}\n"),
+        )
+        .unwrap();
+
+        let main_history = repo.history(&set, "main").unwrap();
+        let expected_main: Vec<HistoryEntry> = [merge_id, c2, c1, c0]
+            .into_iter()
+            .map(|id| reference_history_entry(&repo, id))
+            .collect();
+        assert_eq!(main_history, expected_main);
+        // Verify c0 took [s0, s1] (first occurrence of s1) and c1 took [s2, s1, s3].
+        assert_eq!(
+            main_history[3]
+                .saves
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![s0, s1]
+        );
+        assert_eq!(
+            main_history[2]
+                .saves
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![s2, s1, s3]
+        );
+
+        // 2. Forked cross-branch history on `feature`.
+        let feat_history = repo.history(&set, "feature").unwrap();
+        let expected_feat: Vec<HistoryEntry> = [f1, f0, c1, c0]
+            .into_iter()
+            .map(|id| reference_history_entry(&repo, id))
+            .collect();
+        assert_eq!(feat_history, expected_feat);
+        assert_eq!(
+            feat_history[1]
+                .saves
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![fs0, fs1]
+        );
+        assert_eq!(
+            feat_history[0]
+                .saves
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![fs2]
+        );
+
+        // 3. Merge DAG walk across both branches.
+        let dag = repo.history_dag(&set, "main").unwrap();
+        let expected_dag: Vec<HistoryEntry> = [merge_id, c2, f1, c1, f0, c0]
+            .into_iter()
+            .map(|id| reference_history_entry(&repo, id))
+            .collect();
+        assert_eq!(dag, expected_dag);
+
+        // 4. Out-of-order log on main (c0's save after c1's save -> empty slice for c1).
+        fs::write(&main_log, format!("{s3}\n{s1}\n{s4}\n{merge_save}\n")).unwrap();
+        let skewed = repo.history(&set, "main").unwrap();
+        let expected_skewed: Vec<HistoryEntry> = [merge_id, c2, c1, c0]
+            .into_iter()
+            .map(|id| reference_history_entry(&repo, id))
+            .collect();
+        assert_eq!(skewed, expected_skewed);
+        assert!(skewed[2].saves.is_empty());
+
+        // 5. Missing log file on `feature` -> single-save fallback for f1 and f0.
+        let feat_log = repo.root().join(".dit/logs").join(&set).join("feature");
+        fs::remove_file(&feat_log).unwrap();
+        let missing_log_dag = repo.history_dag(&set, "main").unwrap();
+        let expected_missing: Vec<HistoryEntry> = [merge_id, c2, f1, c1, f0, c0]
+            .into_iter()
+            .map(|id| reference_history_entry(&repo, id))
+            .collect();
+        assert_eq!(missing_log_dag, expected_missing);
+        assert_eq!(
+            missing_log_dag[2]
+                .saves
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![fs2]
+        );
+        assert_eq!(
+            missing_log_dag[4]
+                .saves
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![fs1]
+        );
+
+        // Suppress unused variable warning for `file`.
+        let _ = file;
+    }
+
+    #[test]
+    fn history_walk_reads_each_log_and_commit_once_and_does_not_leak_across_calls() {
+        use crate::repo::{
+            commit_read_count, log_read_count, reset_commit_read_count, reset_log_read_count,
+        };
+
+        let (_root, repo) = repo();
+        let file = set_path(&repo);
+        let main_commits = 25usize;
+        let feat_commits = 25usize;
+
+        let mut set = None;
+        let mut last_main = None;
+        for c in 0..main_commits {
+            for s in 0..3 {
+                write_set(&file, &xml(1, 2, &format!("main-{c}-{s}")));
+                repo.record_save(&file).unwrap().unwrap();
+            }
+            let current_set = set.get_or_insert_with(|| set_id(&repo));
+            last_main = Some(user_commit(&repo, current_set, "main", &format!("m{c}")));
+        }
+        let set = set.unwrap();
+        let fork_base = last_main.unwrap();
+
+        let feat_file = repo.checkout_new_branch(&fork_base, "feature").unwrap();
+        let mut last_feat = None;
+        for c in 0..feat_commits {
+            for s in 0..3 {
+                write_set(&feat_file, &xml(1, 2, &format!("feat-{c}-{s}")));
+                repo.record_save(&feat_file).unwrap().unwrap();
+            }
+            last_feat = Some(user_commit(&repo, &set, "feature", &format!("f{c}")));
+        }
+        let last_feat = last_feat.unwrap();
+
+        let merge_save = save_main(&repo, &xml(1, 2, "merge-final"));
+        let base_commit = repo.read_commit(&fork_base).unwrap();
+        let merge_commit = Commit {
+            set_id: set.clone(),
+            branch: "main".into(),
+            save: merge_save,
+            parent: Some(fork_base),
+            merge_parent: Some(last_feat),
+            message: "merge feature".into(),
+            author: "Ada".into(),
+            kind: CommitKind::User,
+            at: base_commit.at + 10,
+        };
+        let merge_id = repo
+            .store()
+            .put(
+                crate::store::ObjectKind::Commit,
+                &serde_json::to_vec(&merge_commit).unwrap(),
+            )
+            .unwrap();
+        repo.write_ref(&set, "main", &merge_id).unwrap();
+
+        // Single-branch first-parent walk: 26 commits on `main` -> 1 log read, 26 commit reads.
+        reset_log_read_count();
+        reset_commit_read_count();
+        let main_hist = repo.history(&set, "main").unwrap();
+        assert_eq!(main_hist.len(), main_commits + 1);
+        assert_eq!(log_read_count(), 1);
+        assert_eq!(commit_read_count(), main_commits + 1);
+
+        // Cross-branch first-parent walk: 25 commits on `feature` + 25 on `main` -> 2 log reads, 50 commit reads.
+        reset_log_read_count();
+        reset_commit_read_count();
+        let feat_hist = repo.history(&set, "feature").unwrap();
+        assert_eq!(feat_hist.len(), main_commits + feat_commits);
+        assert_eq!(log_read_count(), 2);
+        assert_eq!(commit_read_count(), main_commits + feat_commits);
+
+        // Merge DAG walk: 51 unique commits across 2 branches -> 2 log reads, 51 commit reads.
+        reset_log_read_count();
+        reset_commit_read_count();
+        let dag = repo.history_dag(&set, "main").unwrap();
+        assert_eq!(dag.len(), main_commits + feat_commits + 1);
+        assert_eq!(log_read_count(), 2);
+        assert_eq!(commit_read_count(), main_commits + feat_commits + 1);
+
+        // Walk-scoped cache drops after each call: removing `main`'s log is immediately observed.
+        let main_log = repo.root().join(".dit/logs").join(&set).join("main");
+        fs::remove_file(&main_log).unwrap();
+        let after_delete = repo.history(&set, "main").unwrap();
+        assert_eq!(after_delete.len(), main_commits + 1);
+        assert!(after_delete.iter().all(|entry| entry.saves.len() == 1));
+    }
+}
