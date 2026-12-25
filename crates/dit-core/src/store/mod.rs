@@ -16,6 +16,10 @@ pub use pack::{
     encode_pack_record,
 };
 
+/// The most bytes one object's compressed frame or decompressed payload
+/// (`kind byte ‖ body`) may take.
+pub const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+
 #[cfg(feature = "store")]
 pub use fs::{Batch, LEAF_INLINE_MAX, Store};
 
@@ -28,7 +32,9 @@ mod fs {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::cdc::{self, chunk_ranges};
-    use super::{ObjectId, ObjectKind, ObjectRead, StoreError, encode_chunked, read_leaf};
+    use super::{
+        MAX_OBJECT_BYTES, ObjectId, ObjectKind, ObjectRead, StoreError, encode_chunked, read_leaf,
+    };
 
     /// A leaf up to this many bytes is one Blob; a larger one is chunked.
     pub const LEAF_INLINE_MAX: usize = 256 * 1024;
@@ -421,24 +427,44 @@ mod fs {
     impl ObjectRead for Store {
         /// Reads an object and checks it hashes to its name. It never repairs.
         fn get(&self, id: &ObjectId) -> Result<(ObjectKind, Vec<u8>), StoreError> {
-            let packed = match fs::read(self.path_of(id)) {
-                Ok(packed) => packed,
+            let file = match File::open(self.path_of(id)) {
+                Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Err(StoreError::Missing(*id));
                 }
                 Err(error) => return Err(io_error(error)),
             };
-            let mut raw =
-                zstd::decode_all(packed.as_slice()).map_err(|_| StoreError::Corrupt(*id))?;
+            let file_len = file.metadata().map_err(io_error)?.len();
+            if file_len > MAX_OBJECT_BYTES as u64 {
+                return Err(StoreError::Malformed(format!(
+                    "object {id} compressed frame exceeds {MAX_OBJECT_BYTES} bytes"
+                )));
+            }
+            let decoder = zstd::stream::read::Decoder::new(file.take(MAX_OBJECT_BYTES as u64 + 1))
+                .map_err(|_| StoreError::Corrupt(*id))?;
+            let mut limited = decoder.take(MAX_OBJECT_BYTES as u64);
+            let mut raw = Vec::new();
+            limited
+                .read_to_end(&mut raw)
+                .map_err(|_| StoreError::Corrupt(*id))?;
+            if raw.len() == MAX_OBJECT_BYTES {
+                let extra = io::copy(&mut limited.into_inner().take(1), &mut io::sink())
+                    .map_err(|_| StoreError::Corrupt(*id))?;
+                if extra > 0 {
+                    return Err(StoreError::Malformed(format!(
+                        "object {id} decompressed payload exceeds {MAX_OBJECT_BYTES} bytes"
+                    )));
+                }
+            }
             let kind = raw
                 .first()
                 .and_then(|&byte| ObjectKind::from_byte(byte))
                 .ok_or(StoreError::Corrupt(*id))?;
-            let body = raw.split_off(1);
-            if ObjectId::of(kind, &body) != *id {
+            raw.drain(..1);
+            if ObjectId::of(kind, &raw) != *id {
                 return Err(StoreError::Corrupt(*id));
             }
-            Ok((kind, body))
+            Ok((kind, raw))
         }
     }
 
@@ -790,6 +816,75 @@ mod fs {
                 );
             }
             assert_eq!(store.read_leaf(&chunked).unwrap(), leaf);
+        }
+
+        #[test]
+        fn get_rejects_zstd_decompression_bomb_over_max_object_bytes() {
+            let (dir, store) = store();
+            let id = ObjectId::of(ObjectKind::Blob, b"bomb");
+            let hex = id.to_string();
+            let shard = dir.path().join("objects").join(&hex[..2]);
+            std::fs::create_dir_all(&shard).unwrap();
+
+            // Construct a tiny Zstd frame using RLE blocks that expands to 160 MiB
+            // (1 byte kind + 1280 * 128 KiB spaces).
+            fn block_header(last: u32, block_type: u32, block_size: u32) -> [u8; 3] {
+                let value = (last & 1) | ((block_type & 3) << 1) | (block_size << 3);
+                [
+                    (value & 0xff) as u8,
+                    ((value >> 8) & 0xff) as u8,
+                    ((value >> 16) & 0xff) as u8,
+                ]
+            }
+            let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+            frame.extend_from_slice(&block_header(0, 0, 1));
+            frame.push(ObjectKind::Blob.as_byte());
+            let mut rle = Vec::with_capacity(4);
+            rle.extend_from_slice(&block_header(0, 1, 128 * 1024));
+            rle.push(b' ');
+            for _ in 0..1279 {
+                frame.extend_from_slice(&rle);
+            }
+            frame.extend_from_slice(&block_header(1, 1, 128 * 1024));
+            frame.push(b' ');
+            assert!(frame.len() < 8 * 1024, "compressed bomb should be tiny");
+
+            std::fs::write(shard.join(&hex), &frame).unwrap();
+            let err = store.get(&id).unwrap_err();
+            assert!(matches!(err, StoreError::Malformed(_)), "got {err:?}");
+        }
+
+        #[test]
+        fn get_rejects_compressed_file_over_max_object_bytes() {
+            let (dir, store) = store();
+            let id = ObjectId::of(ObjectKind::Blob, b"oversized-compressed");
+            let hex = id.to_string();
+            let shard = dir.path().join("objects").join(&hex[..2]);
+            std::fs::create_dir_all(&shard).unwrap();
+
+            let file = File::create(shard.join(&hex)).unwrap();
+            file.set_len(MAX_OBJECT_BYTES as u64 + 1).unwrap();
+
+            let err = store.get(&id).unwrap_err();
+            assert!(matches!(err, StoreError::Malformed(_)), "got {err:?}");
+        }
+
+        #[test]
+        fn get_accepts_object_at_max_object_bytes_and_rejects_one_byte_over() {
+            let (_dir, store) = store();
+
+            // `kind byte || body` == MAX_OBJECT_BYTES must succeed.
+            let exact_body = vec![b'a'; MAX_OBJECT_BYTES - 1];
+            let exact_id = store.put(ObjectKind::Blob, &exact_body).unwrap();
+            let (kind, body) = store.get(&exact_id).unwrap();
+            assert_eq!(kind, ObjectKind::Blob);
+            assert_eq!(body.len(), MAX_OBJECT_BYTES - 1);
+
+            // `kind byte || body` == MAX_OBJECT_BYTES + 1 must fail.
+            let over_body = vec![b'b'; MAX_OBJECT_BYTES];
+            let over_id = store.put(ObjectKind::Blob, &over_body).unwrap();
+            let err = store.get(&over_id).unwrap_err();
+            assert!(matches!(err, StoreError::Malformed(_)), "got {err:?}");
         }
     }
 }

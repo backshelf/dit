@@ -1225,7 +1225,7 @@ fn status_says_nothing_of_samples_until_the_setting_has_been_heard() {
 }
 
 #[test]
-fn setting_push_samples_on_a_repo_that_was_never_pushed_says_to_push_first() {
+fn setting_push_samples_on_a_repo_that_was_never_pushed_says_to_bind_first() {
     let fixture = Fixture::new();
     fixture.dit(&["init"]);
 
@@ -1234,9 +1234,23 @@ fn setting_push_samples_on_a_repo_that_was_never_pushed_says_to_push_first() {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             stderr(&output),
-            "This repo has not been pushed yet. Run dit push first."
+            "This repo is not bound to a remote. Run dit remote add <path> or bind it with a hub integration first."
         );
     }
+}
+
+#[test]
+fn remote_add_rejects_http_urls_without_suggesting_unbound_push() {
+    let fixture = Fixture::new();
+    fixture.dit(&["init"]);
+
+    let output = fixture.dit(&["remote", "add", "https://hub.example.com"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(err.contains("dit remote add <path>"), "{err}");
+    assert!(err.contains("dit login <url>"), "{err}");
+    assert!(err.contains("dit clone"), "{err}");
+    assert!(!err.contains("`dit push`"), "{err}");
 }
 
 #[test]

@@ -58,10 +58,11 @@ ditd
 
 ### Connect to an HTTP hub
 
-Any server implementing [`docs/protocol.md`](docs/protocol.md) (`/api/dit/v1/*` with `X-Dit-Protocol-Version: 1`) works as a remote:
+Any server implementing [`docs/protocol.md`](docs/protocol.md) (`/api/dit/v1/*` with `X-Dit-Protocol-Version: 1`) works as a remote. Sign in with `dit login`, then either clone an existing hub repository with `dit clone` or bind a local repository through your hub integration before running standalone `dit push`:
 
 ```bash
 dit login https://hub.example.com
+dit clone https://hub.example.com/repos/<id> "/path/to/My Song Project"
 dit push
 ```
 

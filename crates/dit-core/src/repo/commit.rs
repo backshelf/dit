@@ -1,6 +1,6 @@
 //! Commits: a save the producer named, forming a DAG per set.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,81 @@ use serde::{Deserialize, Serialize};
 use super::save::{epoch_millis, json_error};
 use super::{Repo, RepoError, Save};
 use crate::store::{ObjectId, ObjectKind, ObjectRead, StoreError};
+
+#[cfg(test)]
+thread_local! {
+    static COMMIT_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_commit_read_count() {
+    COMMIT_READ_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn commit_read_count() -> usize {
+    COMMIT_READ_COUNT.with(std::cell::Cell::get)
+}
+
+/// A parsed branch save log together with a first-occurrence index for `O(1)`
+/// position lookups matching `Iterator::position`.
+struct IndexedLog {
+    saves: Vec<ObjectId>,
+    first_index: HashMap<ObjectId, usize>,
+}
+
+impl IndexedLog {
+    fn from_saves(saves: Vec<ObjectId>) -> Self {
+        let mut first_index = HashMap::with_capacity(saves.len());
+        for (idx, &save_id) in saves.iter().enumerate() {
+            first_index.entry(save_id).or_insert(idx);
+        }
+        Self { saves, first_index }
+    }
+
+    fn position(&self, save_id: &ObjectId) -> Option<usize> {
+        self.first_index.get(save_id).copied()
+    }
+}
+
+/// Walk-scoped cache of parsed branch save logs and already-read `Commit`
+/// objects. Dropped when the walk finishes so concurrent writers cannot leave
+/// stale state across calls.
+#[derive(Default)]
+pub(crate) struct HistoryWalk {
+    logs: HashMap<String, HashMap<String, IndexedLog>>,
+    commits: HashMap<ObjectId, Commit>,
+}
+
+impl HistoryWalk {
+    pub(crate) fn read_commit(&mut self, repo: &Repo, id: &ObjectId) -> Result<&Commit, RepoError> {
+        if !self.commits.contains_key(id) {
+            let commit = repo.read_commit(id)?;
+            self.commits.insert(*id, commit);
+        }
+        Ok(&self.commits[id])
+    }
+
+    fn indexed_log(
+        &mut self,
+        repo: &Repo,
+        set_id: &str,
+        branch: &str,
+    ) -> Result<&IndexedLog, RepoError> {
+        let missing = !self
+            .logs
+            .get(set_id)
+            .is_some_and(|branches| branches.contains_key(branch));
+        if missing {
+            let log = repo.log(set_id, branch)?;
+            self.logs
+                .entry(set_id.to_string())
+                .or_default()
+                .insert(branch.to_string(), IndexedLog::from_saves(log));
+        }
+        Ok(&self.logs[set_id][branch])
+    }
+}
 
 /// Who made a commit: the producer, or dit on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,26 +179,27 @@ impl Repo {
         )?)
     }
 
-    /// Builds a [`HistoryEntry`] for a single commit, gathering the saves of its
-    /// own branch's log after its first parent's save up to its own inclusive.
-    /// Falls back to the commit's own save when its save is absent from local logs.
-    pub(crate) fn history_entry_for(
+    /// Builds a [`HistoryEntry`] for a single commit using a walk-scoped cache,
+    /// gathering the saves of its own branch's log after its first parent's save
+    /// up to its own inclusive. Falls back to the commit's own save when its
+    /// save is absent from local logs.
+    pub(crate) fn history_entry_with_walk(
         &self,
         id: ObjectId,
         commit: Commit,
+        walk: &mut HistoryWalk,
     ) -> Result<HistoryEntry, RepoError> {
-        let parent = commit
+        let parent_save = commit
             .parent
-            .map(|parent_id| self.read_commit(&parent_id))
+            .map(|parent_id| walk.read_commit(self, &parent_id).map(|parent| parent.save))
             .transpose()?;
-        let log = self.log(&commit.set_id, &commit.branch)?;
-        let saves = match log.iter().position(|save| *save == commit.save) {
+        let log = walk.indexed_log(self, &commit.set_id, &commit.branch)?;
+        let saves = match log.position(&commit.save) {
             Some(end) => {
-                let start = parent
-                    .as_ref()
-                    .and_then(|parent| log.iter().position(|save| *save == parent.save))
+                let start = parent_save
+                    .and_then(|save| log.position(&save))
                     .map_or(0, |at| (at + 1).min(end + 1));
-                log[start..=end]
+                log.saves[start..=end]
                     .iter()
                     .map(|save| self.read_save(save).map(|read| (*save, read)))
                     .collect::<Result<Vec<_>, _>>()?
@@ -164,6 +240,8 @@ impl Repo {
 
     /// Reads a stored Commit object.
     pub fn read_commit(&self, id: &ObjectId) -> Result<Commit, RepoError> {
+        #[cfg(test)]
+        COMMIT_READ_COUNT.with(|count| count.set(count.get() + 1));
         match self.store.get(id)? {
             (ObjectKind::Commit, body) => Ok(serde_json::from_slice(&body).map_err(json_error)?),
             (other, _) => Err(StoreError::Malformed(format!(
@@ -179,6 +257,7 @@ impl Repo {
     /// checked out from. Cycle-safe.
     /// A commit whose save is in no log here (one restored from the hub) has that save alone.
     pub fn history(&self, set_id: &str, branch: &str) -> Result<Vec<HistoryEntry>, RepoError> {
+        let mut walk = HistoryWalk::default();
         let mut entries = Vec::new();
         let mut visited = HashSet::new();
         let mut current = self.read_ref(set_id, branch)?;
@@ -186,9 +265,9 @@ impl Repo {
             if !visited.insert(id) {
                 break;
             }
-            let commit = self.read_commit(&id)?;
+            let commit = walk.read_commit(self, &id)?.clone();
             current = commit.parent;
-            entries.push(self.history_entry_for(id, commit)?);
+            entries.push(self.history_entry_with_walk(id, commit, &mut walk)?);
         }
         Ok(entries)
     }
@@ -200,19 +279,20 @@ impl Repo {
         let Some(head) = self.read_ref(set_id, branch)? else {
             return Ok(Vec::new());
         };
+        let mut walk = HistoryWalk::default();
         let mut entries = Vec::new();
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
         visited.insert(head);
         queue.push_back(head);
         while let Some(id) = queue.pop_front() {
-            let commit = self.read_commit(&id)?;
+            let commit = walk.read_commit(self, &id)?.clone();
             for parent_id in commit.parent.into_iter().chain(commit.merge_parent) {
                 if visited.insert(parent_id) {
                     queue.push_back(parent_id);
                 }
             }
-            entries.push(self.history_entry_for(id, commit)?);
+            entries.push(self.history_entry_with_walk(id, commit, &mut walk)?);
         }
         Ok(entries)
     }

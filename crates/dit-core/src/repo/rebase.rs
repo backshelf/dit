@@ -9,9 +9,11 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::commit::Commit;
-use super::merge::{merge_picks_with_override, monotonic_timestamp, working_file_fingerprint};
-use super::refs::{atomic_write, check_branch_name, check_set_id, read_optional, remove_if_exists};
-use super::save::{epoch_millis, json_error};
+use super::merge::{
+    BranchOpPrep, monotonic_timestamp, record_conflict_pick, working_file_fingerprint,
+};
+use super::refs::{atomic_write, remove_if_exists};
+use super::save::epoch_millis;
 use super::{Repo, RepoError};
 use crate::merge::{MergeOutcome, MergeReport, TrackConflict, TrackPick};
 use crate::store::ObjectId;
@@ -83,11 +85,7 @@ impl Repo {
     /// Reads the persisted `.dit/REBASE_STATE` if a rebase is currently paused on
     /// conflicts, or `None` when idle.
     pub fn rebase_state(&self) -> Result<Option<RebaseState>, RepoError> {
-        let path = self.dit_dir().join(REBASE_STATE_FILE);
-        let Some(text) = read_optional(&path)? else {
-            return Ok(None);
-        };
-        Ok(Some(serde_json::from_str(&text).map_err(json_error)?))
+        self.read_state_file(REBASE_STATE_FILE)
     }
 
     /// Rebases `target_branch` onto `onto_branch` on `set_id` under `.dit/lock`.
@@ -107,57 +105,32 @@ impl Repo {
         is_open: impl Fn(&Path) -> bool,
     ) -> Result<RebaseResult, RepoError> {
         let _lock = self.lock()?;
-        check_set_id(set_id)?;
-        check_branch_name(target_branch)?;
-        check_branch_name(onto_branch)?;
-        self.check_no_operation_in_progress()?;
+        let prep =
+            match self.prepare_branch_op_unlocked(set_id, target_branch, onto_branch, is_open)? {
+                BranchOpPrep::UpToDate { head } => return Ok(RebaseResult::UpToDate { head }),
+                BranchOpPrep::FastForward { head } => {
+                    return Ok(RebaseResult::FastForward { head });
+                }
+                BranchOpPrep::Diverged(prep) => prep,
+            };
 
-        let (target_branch, target_file) = self.resolve_branch_unlocked(set_id, target_branch)?;
-        let (onto_branch, _) = self.resolve_branch_unlocked(set_id, onto_branch)?;
-        if target_branch.eq_ignore_ascii_case(&onto_branch) {
-            return Err(RepoError::SameBranch(target_branch));
-        }
-
-        if is_open(&target_file) {
-            return Err(RepoError::FileOpenInDaw { path: target_file });
-        }
-
-        let target_head = self
-            .read_ref(set_id, &target_branch)?
-            .ok_or_else(|| RepoError::BranchHasNoCommits(target_branch.clone()))?;
-        let onto_head = self
-            .read_ref(set_id, &onto_branch)?
-            .ok_or_else(|| RepoError::BranchHasNoCommits(onto_branch.clone()))?;
-
-        let target_commit = self.read_commit(&target_head)?;
-        self.check_working_clean(set_id, &target_branch, &target_commit, &target_file)?;
-
-        let lca = self.find_lca(&target_head, &onto_head)?;
-        if lca == onto_head {
-            return Ok(RebaseResult::UpToDate { head: target_head });
-        }
-        if lca == target_head {
-            self.fast_forward_branch_unlocked(set_id, &target_branch, &target_file, &onto_head)?;
-            return Ok(RebaseResult::FastForward { head: onto_head });
-        }
-
-        let queue = self.commits_since_lca(target_head, lca)?;
-        let original_log_len = self.log(set_id, &target_branch)?.len();
-        let working_file_fingerprint = working_file_fingerprint(&target_file)?;
+        let queue = self.commits_since_lca(prep.target_head, prep.lca)?;
+        let original_log_len = self.log(set_id, &prep.target_branch)?.len();
+        let working_file_fingerprint = working_file_fingerprint(&prep.target_file)?;
         let ctx = ReplayContext {
             set_id: set_id.to_string(),
-            target_branch,
-            onto_branch,
-            original_head: target_head,
+            target_branch: prep.target_branch,
+            onto_branch: prep.other_branch,
+            original_head: prep.target_head,
             original_log_len,
             working_file_fingerprint,
-            onto_commit: onto_head,
-            current_head: onto_head,
+            onto_commit: prep.other_head,
+            current_head: prep.other_head,
             replayed_commits: Vec::new(),
             author: author.to_string(),
         };
 
-        self.replay_queue_unlocked(ctx, queue, None, &target_file)
+        self.replay_queue_unlocked(ctx, queue, None, &prep.target_file)
     }
 
     /// Records a user's `Ours`/`Theirs` pick for `conflict_key` in `.dit/REBASE_STATE`.
@@ -168,10 +141,7 @@ impl Repo {
     ) -> Result<RebaseState, RepoError> {
         let _lock = self.lock()?;
         let mut state = self.rebase_state()?.ok_or(RepoError::NoRebaseInProgress)?;
-        if !state.conflicts.iter().any(|c| c.key == conflict_key) {
-            return Err(RepoError::UnknownConflictKey(conflict_key.to_string()));
-        }
-        state.picks.insert(conflict_key.to_string(), pick);
+        record_conflict_pick(&state.conflicts, &mut state.picks, conflict_key, pick)?;
         self.write_rebase_state_unlocked(&state)?;
         Ok(state)
     }
@@ -186,23 +156,18 @@ impl Repo {
     ) -> Result<RebaseResult, RepoError> {
         let _lock = self.lock()?;
         let state = self.rebase_state()?.ok_or(RepoError::NoRebaseInProgress)?;
-        let (target_branch, target_file) =
-            self.resolve_branch_unlocked(&state.set_id, &state.target_branch)?;
-        if is_open(&target_file) {
-            return Err(RepoError::FileOpenInDaw { path: target_file });
-        }
-        self.check_paused_state_fresh(
+        let (target_branch, target_file, first_picks) = self.preflight_continue_unlocked(
             "continue rebase",
             &state.set_id,
-            &target_branch,
+            &state.target_branch,
             state.original_head,
             Some(state.original_log_len),
             state.working_file_fingerprint.as_deref(),
-            &target_file,
+            &state.conflicts,
+            &state.picks,
+            picks_override,
+            is_open,
         )?;
-
-        let first_picks =
-            merge_picks_with_override(&state.conflicts, &state.picks, picks_override)?;
         let mut queue = Vec::with_capacity(1 + state.remaining_commits.len());
         queue.push(state.current_commit);
         queue.extend(state.remaining_commits);
@@ -438,7 +403,6 @@ impl Repo {
     }
 
     fn write_rebase_state_unlocked(&self, state: &RebaseState) -> Result<(), RepoError> {
-        let bytes = serde_json::to_vec_pretty(state).map_err(json_error)?;
-        atomic_write(&self.dit_dir().join(REBASE_STATE_FILE), &bytes)
+        self.write_state_file_unlocked(REBASE_STATE_FILE, state)
     }
 }

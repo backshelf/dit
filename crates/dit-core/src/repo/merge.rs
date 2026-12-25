@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -22,6 +23,24 @@ use crate::store::ObjectId;
 
 /// File name inside `.dit/` holding an in-progress merge's conflict state.
 pub(super) const MERGE_STATE_FILE: &str = "MERGE_STATE";
+
+/// Resolved state of two diverged branches from [`Repo::prepare_branch_op_unlocked`].
+pub(super) struct BranchOpDiverged {
+    pub target_branch: String,
+    pub other_branch: String,
+    pub target_file: PathBuf,
+    pub target_head: ObjectId,
+    pub other_head: ObjectId,
+    pub target_commit: Commit,
+    pub lca: ObjectId,
+}
+
+/// Outcome of the shared merge/rebase entry preamble [`Repo::prepare_branch_op_unlocked`].
+pub(super) enum BranchOpPrep {
+    UpToDate { head: ObjectId },
+    FastForward { head: ObjectId },
+    Diverged(Box<BranchOpDiverged>),
+}
 
 /// Persisted state of an in-progress 3-way merge that stopped on conflicts
 /// (`.dit/MERGE_STATE`).
@@ -195,11 +214,110 @@ impl Repo {
     /// Reads the persisted `.dit/MERGE_STATE` if a merge is currently paused on
     /// conflicts, or `None` when idle.
     pub fn merge_state(&self) -> Result<Option<MergeState>, RepoError> {
-        let path = self.dit_dir().join(MERGE_STATE_FILE);
-        let Some(text) = read_optional(&path)? else {
+        self.read_state_file(MERGE_STATE_FILE)
+    }
+
+    /// Reads a JSON operation state file from `.dit/`, or `None` when absent.
+    pub(super) fn read_state_file<T: DeserializeOwned>(
+        &self,
+        file_name: &str,
+    ) -> Result<Option<T>, RepoError> {
+        let Some(text) = read_optional(&self.dit_dir().join(file_name))? else {
             return Ok(None);
         };
         Ok(Some(serde_json::from_str(&text).map_err(json_error)?))
+    }
+
+    /// Atomically writes a pretty-printed JSON operation state file inside `.dit/`.
+    pub(super) fn write_state_file_unlocked<T: Serialize>(
+        &self,
+        file_name: &str,
+        state: &T,
+    ) -> Result<(), RepoError> {
+        let bytes = serde_json::to_vec_pretty(state).map_err(json_error)?;
+        atomic_write(&self.dit_dir().join(file_name), &bytes)
+    }
+
+    /// Shared 13-step entry preamble for [`Repo::merge`] and [`Repo::rebase`].
+    pub(super) fn prepare_branch_op_unlocked(
+        &self,
+        set_id: &str,
+        target_branch: &str,
+        other_branch: &str,
+        is_open: impl Fn(&Path) -> bool,
+    ) -> Result<BranchOpPrep, RepoError> {
+        check_set_id(set_id)?;
+        check_branch_name(target_branch)?;
+        check_branch_name(other_branch)?;
+        self.check_no_operation_in_progress()?;
+
+        let (target_branch, target_file) = self.resolve_branch_unlocked(set_id, target_branch)?;
+        let (other_branch, _) = self.resolve_branch_unlocked(set_id, other_branch)?;
+        if target_branch.eq_ignore_ascii_case(&other_branch) {
+            return Err(RepoError::SameBranch(target_branch));
+        }
+        if is_open(&target_file) {
+            return Err(RepoError::FileOpenInDaw { path: target_file });
+        }
+
+        let target_head = self
+            .read_ref(set_id, &target_branch)?
+            .ok_or_else(|| RepoError::BranchHasNoCommits(target_branch.clone()))?;
+        let other_head = self
+            .read_ref(set_id, &other_branch)?
+            .ok_or_else(|| RepoError::BranchHasNoCommits(other_branch.clone()))?;
+        let target_commit = self.read_commit(&target_head)?;
+        self.check_working_clean(set_id, &target_branch, &target_commit, &target_file)?;
+
+        let lca = self.find_lca(&target_head, &other_head)?;
+        if lca == other_head {
+            return Ok(BranchOpPrep::UpToDate { head: target_head });
+        }
+        if lca == target_head {
+            self.fast_forward_branch_unlocked(set_id, &target_branch, &target_file, &other_head)?;
+            return Ok(BranchOpPrep::FastForward { head: other_head });
+        }
+        Ok(BranchOpPrep::Diverged(Box::new(BranchOpDiverged {
+            target_branch,
+            other_branch,
+            target_file,
+            target_head,
+            other_head,
+            target_commit,
+            lca,
+        })))
+    }
+
+    /// Shared continue preflight for paused merge/rebase operations.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn preflight_continue_unlocked(
+        &self,
+        operation: &str,
+        set_id: &str,
+        target_branch: &str,
+        expected_head: ObjectId,
+        expected_log_len: Option<usize>,
+        expected_fingerprint: Option<&str>,
+        conflicts: &[TrackConflict],
+        persisted_picks: &BTreeMap<String, TrackPick>,
+        picks_override: Option<&BTreeMap<String, TrackPick>>,
+        is_open: impl Fn(&Path) -> bool,
+    ) -> Result<(String, PathBuf, BTreeMap<String, TrackPick>), RepoError> {
+        let (target_branch, target_file) = self.resolve_branch_unlocked(set_id, target_branch)?;
+        if is_open(&target_file) {
+            return Err(RepoError::FileOpenInDaw { path: target_file });
+        }
+        self.check_paused_state_fresh(
+            operation,
+            set_id,
+            &target_branch,
+            expected_head,
+            expected_log_len,
+            expected_fingerprint,
+            &target_file,
+        )?;
+        let picks = merge_picks_with_override(conflicts, persisted_picks, picks_override)?;
+        Ok((target_branch, target_file, picks))
     }
 
     /// Merges `source_branch` into `target_branch` on `set_id` under `.dit/lock`.
@@ -219,43 +337,16 @@ impl Repo {
         is_open: impl Fn(&Path) -> bool,
     ) -> Result<MergeResult, RepoError> {
         let _lock = self.lock()?;
-        check_set_id(set_id)?;
-        check_branch_name(target_branch)?;
-        check_branch_name(source_branch)?;
-        self.check_no_operation_in_progress()?;
+        let prep =
+            match self.prepare_branch_op_unlocked(set_id, target_branch, source_branch, is_open)? {
+                BranchOpPrep::UpToDate { head } => return Ok(MergeResult::UpToDate { head }),
+                BranchOpPrep::FastForward { head } => return Ok(MergeResult::FastForward { head }),
+                BranchOpPrep::Diverged(prep) => prep,
+            };
 
-        let (target_branch, target_file) = self.resolve_branch_unlocked(set_id, target_branch)?;
-        let (source_branch, _) = self.resolve_branch_unlocked(set_id, source_branch)?;
-        if target_branch.eq_ignore_ascii_case(&source_branch) {
-            return Err(RepoError::SameBranch(target_branch));
-        }
-
-        if is_open(&target_file) {
-            return Err(RepoError::FileOpenInDaw { path: target_file });
-        }
-
-        let ours_head = self
-            .read_ref(set_id, &target_branch)?
-            .ok_or_else(|| RepoError::BranchHasNoCommits(target_branch.clone()))?;
-        let theirs_head = self
-            .read_ref(set_id, &source_branch)?
-            .ok_or_else(|| RepoError::BranchHasNoCommits(source_branch.clone()))?;
-
-        let ours_commit = self.read_commit(&ours_head)?;
-        self.check_working_clean(set_id, &target_branch, &ours_commit, &target_file)?;
-
-        let lca = self.find_lca(&ours_head, &theirs_head)?;
-        if lca == theirs_head {
-            return Ok(MergeResult::UpToDate { head: ours_head });
-        }
-        if lca == ours_head {
-            self.fast_forward_branch_unlocked(set_id, &target_branch, &target_file, &theirs_head)?;
-            return Ok(MergeResult::FastForward { head: theirs_head });
-        }
-
-        let base_xml = self.materialise_commit_xml(&lca)?;
-        let ours_xml = self.materialise_commit_xml(&ours_head)?;
-        let theirs_xml = self.materialise_commit_xml(&theirs_head)?;
+        let base_xml = self.materialise_commit_xml(&prep.lca)?;
+        let ours_xml = self.materialise_commit_xml(&prep.target_head)?;
+        let theirs_xml = self.materialise_commit_xml(&prep.other_head)?;
 
         let empty_picks = BTreeMap::new();
         match self
@@ -265,12 +356,12 @@ impl Repo {
             MergeOutcome::Clean { document, report } => {
                 let commit_id = self.finish_merge_commit_unlocked(
                     set_id,
-                    &target_branch,
-                    &source_branch,
-                    &target_file,
-                    ours_head,
-                    theirs_head,
-                    &ours_commit,
+                    &prep.target_branch,
+                    &prep.other_branch,
+                    &prep.target_file,
+                    prep.target_head,
+                    prep.other_head,
+                    &prep.target_commit,
                     author,
                     &document,
                 )?;
@@ -280,15 +371,15 @@ impl Repo {
                 })
             }
             MergeOutcome::Conflicts { conflicts, report } => {
-                let original_log_len = Some(self.log(set_id, &target_branch)?.len());
-                let working_file_fingerprint = working_file_fingerprint(&target_file)?;
+                let original_log_len = Some(self.log(set_id, &prep.target_branch)?.len());
+                let working_file_fingerprint = working_file_fingerprint(&prep.target_file)?;
                 let state = MergeState {
                     set_id: set_id.to_string(),
-                    target_branch,
-                    source_branch,
-                    base_commit: lca,
-                    ours_commit: ours_head,
-                    theirs_commit: theirs_head,
+                    target_branch: prep.target_branch,
+                    source_branch: prep.other_branch,
+                    base_commit: prep.lca,
+                    ours_commit: prep.target_head,
+                    theirs_commit: prep.other_head,
                     original_log_len,
                     working_file_fingerprint,
                     conflicts,
@@ -308,10 +399,7 @@ impl Repo {
     pub fn merge_pick(&self, conflict_key: &str, pick: TrackPick) -> Result<MergeState, RepoError> {
         let _lock = self.lock()?;
         let mut state = self.merge_state()?.ok_or(RepoError::NoMergeInProgress)?;
-        if !state.conflicts.iter().any(|c| c.key == conflict_key) {
-            return Err(RepoError::UnknownConflictKey(conflict_key.to_string()));
-        }
-        state.picks.insert(conflict_key.to_string(), pick);
+        record_conflict_pick(&state.conflicts, &mut state.picks, conflict_key, pick)?;
         self.write_merge_state_unlocked(&state)?;
         Ok(state)
     }
@@ -327,22 +415,18 @@ impl Repo {
     ) -> Result<MergeResult, RepoError> {
         let _lock = self.lock()?;
         let mut state = self.merge_state()?.ok_or(RepoError::NoMergeInProgress)?;
-        let (target_branch, target_file) =
-            self.resolve_branch_unlocked(&state.set_id, &state.target_branch)?;
-        if is_open(&target_file) {
-            return Err(RepoError::FileOpenInDaw { path: target_file });
-        }
-        self.check_paused_state_fresh(
+        let (target_branch, target_file, picks) = self.preflight_continue_unlocked(
             "continue merge",
             &state.set_id,
-            &target_branch,
+            &state.target_branch,
             state.ours_commit,
             state.original_log_len,
             state.working_file_fingerprint.as_deref(),
-            &target_file,
+            &state.conflicts,
+            &state.picks,
+            picks_override,
+            is_open,
         )?;
-
-        let picks = merge_picks_with_override(&state.conflicts, &state.picks, picks_override)?;
         let base_xml = self.materialise_commit_xml(&state.base_commit)?;
         let ours_xml = self.materialise_commit_xml(&state.ours_commit)?;
         let theirs_xml = self.materialise_commit_xml(&state.theirs_commit)?;
@@ -430,8 +514,7 @@ impl Repo {
     }
 
     fn write_merge_state_unlocked(&self, state: &MergeState) -> Result<(), RepoError> {
-        let bytes = serde_json::to_vec_pretty(state).map_err(json_error)?;
-        atomic_write(&self.dit_dir().join(MERGE_STATE_FILE), &bytes)
+        self.write_state_file_unlocked(MERGE_STATE_FILE, state)
     }
 
     /// Fails with [`RepoError::MergeInProgress`] or [`RepoError::RebaseInProgress`]
@@ -719,6 +802,20 @@ pub(super) fn monotonic_timestamp(previous: Option<i64>) -> i64 {
         Some(prev) if now <= prev => prev + 1,
         _ => now,
     }
+}
+
+/// Validates that `conflict_key` belongs to `conflicts` and records `pick` in `picks`.
+pub(super) fn record_conflict_pick(
+    conflicts: &[TrackConflict],
+    picks: &mut BTreeMap<String, TrackPick>,
+    conflict_key: &str,
+    pick: TrackPick,
+) -> Result<(), RepoError> {
+    if !conflicts.iter().any(|c| c.key == conflict_key) {
+        return Err(RepoError::UnknownConflictKey(conflict_key.to_string()));
+    }
+    picks.insert(conflict_key.to_string(), pick);
+    Ok(())
 }
 
 /// Combines persisted picks with optional `picks_override`, validates every
