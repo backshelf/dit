@@ -3,8 +3,8 @@
 //! generic push queue, and an injected [`DaemonHooks`] extension.
 //!
 //! One thread, the worker, owns the [`Daemon`] and every repo mutation. The others turn what they
-//! observe into [`Input`]s. Every helper thread wakes at least every 100 ms to see whether it
-//! should stop.
+//! observe into [`Input`]s, blocking on channels or condition variables until work or shutdown
+//! arrives.
 //!
 //! Host-specific extensions plug in via [`DaemonHooks`]; [`start_core`] and [`CoreRunning`] stay
 //! completely generic.
@@ -12,9 +12,8 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -24,7 +23,7 @@ use dit_core::remote::Remote;
 use crate::Clock;
 use crate::daemon::{Config, Daemon};
 use crate::event::{DaemonEvent, Input};
-use crate::fswatch::{FsError, FsEvent, Fswatch};
+use crate::fswatch::{ErrorSubscription, FsError, FsEvent, Fswatch};
 use crate::hooks::{DEFAULT_HEARTBEAT_INTERVAL_MS, DaemonHooks, HookContext};
 use crate::queue::{Phase, Queue, QueueOptions};
 use crate::route::{Link, Router, Tracking};
@@ -189,17 +188,55 @@ impl RemoteWiring {
     }
 }
 
+/// Shared shutdown signal backed by a `Mutex<bool>` and `Condvar` so periodic helper threads
+/// sleep for their full interval and wake immediately on shutdown.
+struct StopSignal {
+    stopped: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        StopSignal {
+            stopped: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn trigger(&self) {
+        let mut stopped = self.stopped.lock().unwrap_or_else(|p| p.into_inner());
+        *stopped = true;
+        self.changed.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits for up to `duration`, returning `true` immediately when shutdown is triggered.
+    fn wait_timeout(&self, duration: Duration) -> bool {
+        let stopped = self.stopped.lock().unwrap_or_else(|p| p.into_inner());
+        let (stopped, _) = self
+            .changed
+            .wait_timeout_while(stopped, duration, |stopped| !*stopped)
+            .unwrap_or_else(|p| p.into_inner());
+        *stopped
+    }
+}
+
 /// A running generic daemon (with any [`DaemonHooks`] implementation). Dropping it stops it cleanly.
 pub struct CoreRunning {
     inputs: Sender<Input>,
     events: Option<Receiver<DaemonEvent>>,
     fswatch: Arc<Fswatch>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
+    worker: Option<JoinHandle<()>>,
     threads: Vec<JoinHandle<()>>,
     remote: Arc<RemoteLifecycle>,
     hooks: Arc<dyn DaemonHooks>,
     stopped: bool,
-    _script: Option<ScriptServer>,
+    fs_err_sub: Option<ErrorSubscription>,
+    script: Option<ScriptServer>,
 }
 
 impl CoreRunning {
@@ -269,8 +306,17 @@ impl CoreRunning {
             return;
         }
         self.stopped = true;
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.trigger();
         let _ = self.inputs.send(Input::Stop);
+        // Join the worker first so `Daemon` drops `daemon_tx`, `fs_tx`, and all `Fswatch`
+        // `Subscription` handles, closing `daemon_rx` and `fs_rx`.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        // Drop remaining upstream producers before joining helper threads so `fs_err_rx` and
+        // `script_rx` disconnect immediately.
+        self.fs_err_sub.take();
+        self.script.take();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -285,37 +331,29 @@ impl Drop for CoreRunning {
     }
 }
 
-/// Runs `step` for each item until `stop` is set or the channel closes.
+/// Runs `step` for each item until the channel closes.
 fn forward<T: Send + 'static>(
-    stop: Arc<AtomicBool>,
     receiver: Receiver<T>,
     mut step: impl FnMut(T) + Send + 'static,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        while !stop.load(Ordering::SeqCst) {
-            match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(item) => step(item),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
+        while let Ok(item) = receiver.recv() {
+            step(item);
         }
     })
 }
 
-/// Calls `step` every `every` until `stop` is set.
+/// Calls `step` every `every` until `stop` is triggered.
 fn every(
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     every: Duration,
     mut step: impl FnMut() + Send + 'static,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        while !stop.load(Ordering::SeqCst) {
+        while !stop.is_stopped() {
             step();
-            let mut waited = Duration::ZERO;
-            while waited < every && !stop.load(Ordering::SeqCst) {
-                let nap = Duration::from_millis(100).min(every - waited);
-                thread::sleep(nap);
-                waited += nap;
+            if stop.wait_timeout(every) {
+                return;
             }
         }
     })
@@ -331,7 +369,7 @@ pub fn start_core(
     hooks: Arc<dyn DaemonHooks>,
 ) -> io::Result<CoreRunning> {
     let fswatch = Arc::new(Fswatch::new().map_err(io::Error::other)?);
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(StopSignal::new());
     let (inputs, input_rx) = mpsc::channel::<Input>();
     let (app_tx, events) = mpsc::channel();
     let (daemon_tx, daemon_rx) = mpsc::channel();
@@ -379,12 +417,12 @@ pub fn start_core(
     };
     let initial_queue = options.remote.map(|remote| wiring.build(remote));
 
-    fswatch.on_error(fs_err_tx);
+    let fs_err_sub = fswatch.on_error(fs_err_tx);
     let mut daemon = Daemon::with_hooks(config, daemon_tx, hooks.clone())
         .with_heartbeat_interval_ms(options.heartbeat_interval_ms);
     daemon.watch(fswatch.clone(), fs_tx);
 
-    threads.push(thread::spawn(move || {
+    let worker = thread::spawn(move || {
         daemon.launch();
         while let Ok(input) = input_rx.recv() {
             if matches!(input, Input::Stop) {
@@ -392,16 +430,16 @@ pub fn start_core(
             }
             daemon.on_event(input);
         }
-    }));
+    });
     {
         let inputs = inputs.clone();
-        threads.push(forward(stop.clone(), fs_rx, move |event| {
+        threads.push(forward(fs_rx, move |event| {
             let _ = inputs.send(Input::Fs(event));
         }));
     }
     {
         let inputs = inputs.clone();
-        threads.push(forward(stop.clone(), fs_err_rx, move |error| {
+        threads.push(forward(fs_err_rx, move |error| {
             let _ = inputs.send(Input::FsError(error));
         }));
     }
@@ -427,14 +465,14 @@ pub fn start_core(
     }
     let script = script.map(|(server, script_rx)| {
         let inputs = inputs.clone();
-        threads.push(forward(stop.clone(), script_rx, move |(conn_id, event)| {
+        threads.push(forward(script_rx, move |(conn_id, event)| {
             let _ = inputs.send(Input::ScriptConn { conn_id, event });
         }));
         server
     });
     {
         let router = Router { link, tracking };
-        threads.push(forward(stop.clone(), daemon_rx, move |event| {
+        threads.push(forward(daemon_rx, move |event| {
             router.route(&event);
             let _ = app_tx.send(event);
         }));
@@ -444,6 +482,7 @@ pub fn start_core(
         events: Some(events),
         fswatch,
         stop,
+        worker: Some(worker),
         threads,
         remote: Arc::new(RemoteLifecycle {
             lifecycle: Mutex::new(()),
@@ -452,7 +491,8 @@ pub fn start_core(
         }),
         hooks,
         stopped: false,
-        _script: script,
+        fs_err_sub: Some(fs_err_sub),
+        script,
     })
 }
 
@@ -569,5 +609,98 @@ mod tests {
         assert!(!hooks.stopped.load(Ordering::SeqCst));
         running.stop();
         assert!(hooks.stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn idle_core_blocks_without_polling_and_stops_quickly_with_open_script_client() {
+        use std::io::Write;
+        use std::net::{Ipv4Addr, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        use dit_core::remote::test_support::{MockServer, Reply, remote_to};
+
+        use crate::SystemClock;
+
+        struct CountingClock {
+            calls: AtomicUsize,
+        }
+
+        impl Clock for CountingClock {
+            fn now_ms(&self) -> i64 {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                SystemClock.now_ms()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let script_dir = dir.path().join("script");
+        let server = MockServer::route(|_| Reply::json(200, "{}".to_string()));
+        let clock = Arc::new(CountingClock {
+            calls: AtomicUsize::new(0),
+        });
+        let config = Config {
+            registry: Registry::new(Vec::new()).unwrap(),
+            repos_file: dir.path().join("repos.toml"),
+            home: dir.path().to_path_buf(),
+            clock: clock.clone(),
+            lock_wait: Duration::from_millis(50),
+        };
+        let running = start_core(
+            config,
+            CoreOptions {
+                script_folder: Some(script_dir.clone()),
+                app_version: "1.0.0".to_string(),
+                tick: Duration::from_secs(60),
+                poll: Duration::from_secs(60),
+                remote: Some(Arc::new(remote_to(&server))),
+                ..CoreOptions::default()
+            },
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+
+        // Wait for startup launch to settle.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match running.events().recv_timeout(left) {
+                Ok(DaemonEvent::Launched) => break,
+                Ok(_) => {}
+                Err(error) => panic!("expected Launched event: {error}"),
+            }
+        }
+
+        // Open a DAW script TCP connection and complete the hello handshake so the server holds an
+        // active client reader thread across shutdown.
+        let port_file = fs::read_to_string(script_dir.join("port")).unwrap();
+        let (port, nonce) = port_file.split_once('\n').unwrap();
+        let port: u16 = port.parse().unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        writeln!(
+            client,
+            r#"{{"type":"hello","nonce":"{nonce}","live":"12.4.6","script":"1"}}"#
+        )
+        .unwrap();
+
+        // Let the initial script handshake settle, then verify Queue and helper threads stay idle.
+        thread::sleep(Duration::from_millis(100));
+        let calls_before = clock.calls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(450));
+        let calls_after = clock.calls.load(Ordering::SeqCst);
+        assert_eq!(
+            calls_after - calls_before,
+            0,
+            "idle Queue and helper threads must not poll the clock while idle"
+        );
+
+        let started_stop = Instant::now();
+        running.stop();
+        let elapsed = started_stop.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "stop() with 60s intervals and open script client took {elapsed:?}"
+        );
+        drop(client);
     }
 }

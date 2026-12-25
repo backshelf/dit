@@ -182,6 +182,10 @@ impl Clock for FakeClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
+
+    fn max_wait(&self) -> Option<Duration> {
+        Some(Duration::from_millis(10))
+    }
 }
 
 /// A project folder `<temp>/<name> Project`, canonical, with a repo in it.

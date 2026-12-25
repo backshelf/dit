@@ -76,9 +76,6 @@ impl Default for QueueOptions {
     }
 }
 
-/// How long the worker sleeps between looks at the clock, which a test owns.
-const LOOK: Duration = Duration::from_millis(100);
-
 /// The wait after a 429: the hub's rate-limit window is a minute.
 const RATE_LIMITED_MS: i64 = 60_000;
 
@@ -120,6 +117,18 @@ impl State {
         let failures = self.failures.get(&repo).copied().unwrap_or(0);
         self.running = Some(repo.clone());
         Some((repo, entry.phase, failures))
+    }
+
+    /// The earliest `due` timestamp among unheld entries, or `None` when signed out or no unheld entry exists.
+    fn next_due(&self) -> Option<i64> {
+        if self.signed_out {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|(repo, _)| !self.held.contains(*repo))
+            .map(|(_, entry)| entry.due)
+            .min()
     }
 
     /// Wants `repo` at `phase` no earlier than `due`; an entry already there keeps the larger phase and the later
@@ -344,11 +353,25 @@ fn work(
                 {
                     break (repo, phase, failures, state.remote.clone());
                 }
-                state = shared
-                    .changed
-                    .wait_timeout(state, LOOK)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .0;
+                state = match state.next_due() {
+                    Some(due) => {
+                        let remaining =
+                            Duration::from_millis(due.saturating_sub(now).max(0) as u64);
+                        let wait = match clock.max_wait() {
+                            Some(cap) => remaining.min(cap),
+                            None => remaining,
+                        };
+                        shared
+                            .changed
+                            .wait_timeout(state, wait)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .0
+                    }
+                    None => shared
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                };
             }
         };
         let (repo, phase, failures, remote) = job;

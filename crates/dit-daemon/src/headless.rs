@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
@@ -247,11 +248,67 @@ impl HeadlessState {
     }
 }
 
+enum HeadlessMessage {
+    DaemonEvent(DaemonEvent),
+    IpcInput(Input),
+    Push(PathBuf, Phase),
+    Shutdown,
+    DaemonDisconnected,
+}
+
+/// Cloneable trigger that wakes the headless daemon main loop immediately on shutdown.
+#[derive(Clone, Default)]
+pub struct ShutdownHandle {
+    inner: Arc<ShutdownInner>,
+}
+
+#[derive(Default)]
+struct ShutdownInner {
+    triggered: AtomicBool,
+    waker: Mutex<Option<Sender<HeadlessMessage>>>,
+}
+
+impl ShutdownHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests graceful shutdown and wakes the headless main loop immediately.
+    pub fn trigger(&self) {
+        self.inner.triggered.store(true, Ordering::SeqCst);
+        if let Some(tx) = self
+            .inner
+            .waker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let _ = tx.send(HeadlessMessage::Shutdown);
+        }
+    }
+
+    pub fn is_triggered(&self) -> bool {
+        self.inner.triggered.load(Ordering::SeqCst)
+    }
+
+    fn attach(&self, tx: Sender<HeadlessMessage>) {
+        let mut waker = self.inner.waker.lock().unwrap_or_else(|p| p.into_inner());
+        *waker = Some(tx.clone());
+        if self.inner.triggered.load(Ordering::SeqCst) {
+            let _ = tx.send(HeadlessMessage::Shutdown);
+        }
+    }
+
+    fn detach(&self) {
+        *self.inner.waker.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 struct HeadlessIpcHandler {
     state: Arc<Mutex<HeadlessState>>,
-    inputs: Sender<Input>,
-    pushes: Sender<(PathBuf, Phase)>,
-    shutdown: Arc<AtomicBool>,
+    messages: Sender<HeadlessMessage>,
+    shutdown: ShutdownHandle,
+    legacy_shutdown: Option<Arc<AtomicBool>>,
     registry: Registry,
     repos_file: PathBuf,
 }
@@ -319,7 +376,9 @@ impl HeadlessIpcHandler {
                 {
                     return Self::err(error.to_string());
                 }
-                let _ = self.inputs.send(Input::AddRepo(canonical.clone()));
+                let _ = self
+                    .messages
+                    .send(HeadlessMessage::IpcInput(Input::AddRepo(canonical.clone())));
                 Self::ok(format!("Watching {}\n", canonical.display()))
             }
             ["push", rest @ ..] => {
@@ -328,11 +387,16 @@ impl HeadlessIpcHandler {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| cwd.into());
                 let canonical = target.canonicalize().unwrap_or(target);
-                let _ = self.pushes.send((canonical.clone(), Phase::Commits));
+                let _ = self
+                    .messages
+                    .send(HeadlessMessage::Push(canonical.clone(), Phase::Commits));
                 Self::ok(format!("Queued push for {}\n", canonical.display()))
             }
             ["stop"] => {
-                self.shutdown.store(true, Ordering::SeqCst);
+                if let Some(flag) = &self.legacy_shutdown {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                self.shutdown.trigger();
                 Self::ok("Stopping ditd.\n".to_string())
             }
             _ => Self::err(
@@ -356,7 +420,9 @@ impl HeadlessIpcHandler {
         if let Err(error) = RepoList::update(&self.repos_file, |list| list.add(&canonical)) {
             return Self::err(error.to_string());
         }
-        let _ = self.inputs.send(Input::AddRepo(canonical.clone()));
+        let _ = self
+            .messages
+            .send(HeadlessMessage::IpcInput(Input::AddRepo(canonical.clone())));
         Self::ok(format!("Initialised {}\n", canonical.display()))
     }
 }
@@ -399,12 +465,45 @@ pub fn run(cli: Cli, shutdown: Arc<AtomicBool>) -> Result<(), String> {
     run_resolved(resolved, registry, Arc::new(SystemClock), shutdown)
 }
 
+/// Runs the headless `ditd` daemon with default DAW registry, [`SystemClock`], and a blocking
+/// [`ShutdownHandle`] that wakes the main loop immediately on shutdown.
+pub fn run_with_shutdown(cli: Cli, shutdown: ShutdownHandle) -> Result<(), String> {
+    let registry = dit_daws::registry();
+    let resolved = cli.resolve(&registry)?;
+    run_resolved_with_shutdown(resolved, registry, Arc::new(SystemClock), shutdown)
+}
+
 /// Runs the headless `ditd` daemon with an explicit [`ResolvedConfig`], [`Registry`], and [`Clock`].
 pub fn run_resolved(
     resolved: ResolvedConfig,
     registry: Registry,
     clock: Arc<dyn Clock>,
     shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let handle = ShutdownHandle::new();
+    if shutdown.load(Ordering::SeqCst) {
+        handle.trigger();
+    }
+    run_resolved_inner(resolved, registry, clock, handle, Some(shutdown))
+}
+
+/// Runs the headless `ditd` daemon with an explicit [`ResolvedConfig`], [`Registry`], [`Clock`],
+/// and [`ShutdownHandle`].
+pub fn run_resolved_with_shutdown(
+    resolved: ResolvedConfig,
+    registry: Registry,
+    clock: Arc<dyn Clock>,
+    shutdown: ShutdownHandle,
+) -> Result<(), String> {
+    run_resolved_inner(resolved, registry, clock, shutdown, None)
+}
+
+fn run_resolved_inner(
+    resolved: ResolvedConfig,
+    registry: Registry,
+    clock: Arc<dyn Clock>,
+    shutdown: ShutdownHandle,
+    legacy_shutdown: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     if !resolved.watch.is_empty() {
         RepoList::update(&resolved.repos_file, |list| {
@@ -473,7 +572,7 @@ pub fn run_resolved(
         },
     };
 
-    let running = start_core(config, core_options, Arc::new(NoopHooks))
+    let mut running = start_core(config, core_options, Arc::new(NoopHooks))
         .map_err(|error| format!("failed to start daemon: {error}"))?;
 
     let state = Arc::new(Mutex::new(HeadlessState {
@@ -481,15 +580,28 @@ pub fn run_resolved(
         ..HeadlessState::default()
     }));
 
-    let (ipc_inputs_tx, ipc_inputs_rx) = mpsc::channel::<Input>();
-    let (push_tx, push_rx) = mpsc::channel::<(PathBuf, Phase)>();
+    let (msg_tx, msg_rx) = mpsc::channel::<HeadlessMessage>();
+    shutdown.attach(msg_tx.clone());
+
+    let core_events = running.take_events().expect("fresh CoreRunning");
+    let event_bridge = {
+        let msg_tx = msg_tx.clone();
+        thread::spawn(move || {
+            while let Ok(event) = core_events.recv() {
+                if msg_tx.send(HeadlessMessage::DaemonEvent(event)).is_err() {
+                    return;
+                }
+            }
+            let _ = msg_tx.send(HeadlessMessage::DaemonDisconnected);
+        })
+    };
 
     let _serving = ipc_server.map(|server| {
         let handler = Arc::new(HeadlessIpcHandler {
             state: state.clone(),
-            inputs: ipc_inputs_tx,
-            pushes: push_tx,
+            messages: msg_tx.clone(),
             shutdown: shutdown.clone(),
+            legacy_shutdown: legacy_shutdown.clone(),
             registry,
             repos_file: resolved.repos_file.clone(),
         });
@@ -508,16 +620,15 @@ pub fn run_resolved(
         );
     }
 
-    while !shutdown.load(Ordering::SeqCst) {
-        while let Ok(input) = ipc_inputs_rx.try_recv() {
-            running.send(input);
-        }
-        while let Ok((repo, phase)) = push_rx.try_recv() {
-            running.push(&repo, phase);
-        }
-
-        match running.events().recv_timeout(Duration::from_millis(100)) {
-            Ok(event) => {
+    while !shutdown.is_triggered()
+        && !legacy_shutdown
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    {
+        match msg_rx.recv() {
+            Ok(HeadlessMessage::IpcInput(input)) => running.send(input),
+            Ok(HeadlessMessage::Push(repo, phase)) => running.push(&repo, phase),
+            Ok(HeadlessMessage::DaemonEvent(event)) => {
                 if resolved.verbose {
                     log_event(&event);
                 }
@@ -550,13 +661,14 @@ pub fn run_resolved(
                     break;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Ok(HeadlessMessage::Shutdown | HeadlessMessage::DaemonDisconnected) | Err(_) => break,
         }
     }
 
+    shutdown.detach();
     drop(_serving);
     running.stop();
+    let _ = event_bridge.join();
     if resolved.verbose {
         eprintln!("ditd: stopped");
     }

@@ -9,13 +9,14 @@
 //! connection (the script is recreated per set, so connections come and go); a line over [`MAX_LINE`] ends its
 //! connection. Lines that do not parse as a message are skipped, so a newer script can say more than this app knows.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -110,12 +111,14 @@ struct Hello {
     script: String,
 }
 
-/// A running listener. Dropping it stops accepting and removes the port file; connections already open end when
-/// their script hangs up.
+/// A running listener. Dropping it stops accepting, clears its event sink, shuts down active client
+/// connections, and removes the port file.
 pub struct ScriptServer {
     port: u16,
     folder: PathBuf,
     stop: Arc<AtomicBool>,
+    events: SharedEvents,
+    active_streams: ActiveStreams,
     accepting: Option<JoinHandle<()>>,
 }
 
@@ -170,11 +173,16 @@ impl ScriptServer {
         let nonce = random_nonce()?;
         write_port_file(folder, port, &nonce)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let shared_events: SharedEvents = Arc::new(Mutex::new(Some(events)));
+        let active_streams: ActiveStreams = Arc::new(Mutex::new(HashMap::new()));
         let accepting = {
             let stop = stop.clone();
+            let events = shared_events.clone();
+            let active_streams = active_streams.clone();
             let app = app.to_string();
             let open = Arc::new(AtomicUsize::new(0));
             let next_conn_id = Arc::new(AtomicU64::new(1));
+            let next_stream_id = AtomicU64::new(1);
             thread::spawn(move || {
                 for stream in listener.incoming() {
                     if stop.load(Ordering::SeqCst) {
@@ -188,6 +196,17 @@ impl ScriptServer {
                     let Some(counted) = Open::take(&open, limits.max_open) else {
                         continue;
                     };
+                    let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
+                    let registered = stream.try_clone().ok().map(|cloned| {
+                        active_streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(stream_id, cloned);
+                        ActiveStreamGuard {
+                            id: stream_id,
+                            streams: active_streams.clone(),
+                        }
+                    });
                     let (events, nonce, app, next_conn_id) = (
                         events.clone(),
                         nonce.clone(),
@@ -204,6 +223,7 @@ impl ScriptServer {
                             &next_conn_id,
                             &events,
                         );
+                        drop(registered);
                         drop(counted);
                     });
                 }
@@ -213,6 +233,8 @@ impl ScriptServer {
             port,
             folder: folder.to_path_buf(),
             stop,
+            events: shared_events,
+            active_streams,
             accepting: Some(accepting),
         })
     }
@@ -229,6 +251,19 @@ impl Drop for ScriptServer {
         let _ = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)));
         if let Some(accepting) = self.accepting.take() {
             let _ = accepting.join();
+        }
+        // Clear the event sender first so any downstream channel disconnects immediately even if a
+        // client reader thread is still unwinding.
+        *self.events.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let streams: Vec<TcpStream> = self
+            .active_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, stream)| stream)
+            .collect();
+        for stream in streams {
+            let _ = stream.shutdown(Shutdown::Both);
         }
         let _ = fs::remove_file(self.folder.join(PORT_FILE));
     }
@@ -307,6 +342,28 @@ impl Drop for Open {
     }
 }
 
+type SharedEvents = Arc<Mutex<Option<Sender<(u64, ScriptEvent)>>>>;
+type ActiveStreams = Arc<Mutex<HashMap<u64, TcpStream>>>;
+
+struct ActiveStreamGuard {
+    id: u64,
+    streams: ActiveStreams,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+fn send_event(events: &SharedEvents, conn_id: u64, event: ScriptEvent) -> bool {
+    let sender = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sender.is_some_and(|sender| sender.send((conn_id, event)).is_ok())
+}
+
 fn serve(
     stream: TcpStream,
     accepted: Instant,
@@ -314,7 +371,7 @@ fn serve(
     nonce: &str,
     app: &str,
     next_conn_id: &AtomicU64,
-    events: &Sender<(u64, ScriptEvent)>,
+    events: &SharedEvents,
 ) {
     let Ok(read_half) = stream.try_clone() else {
         return;
@@ -345,19 +402,17 @@ fn serve(
         live: hello.live,
         script: hello.script,
     };
-    if events.send((conn_id, connected)).is_err() {
+    if !send_event(events, conn_id, connected) {
         return;
     }
     while let Ok(Some(line)) = read_line(&mut reader) {
         if let Ok(message) = serde_json::from_str::<ScriptMessage>(&line)
-            && events
-                .send((conn_id, ScriptEvent::Message(message)))
-                .is_err()
+            && !send_event(events, conn_id, ScriptEvent::Message(message))
         {
             return;
         }
     }
-    let _ = events.send((conn_id, ScriptEvent::Disconnected));
+    let _ = send_event(events, conn_id, ScriptEvent::Disconnected);
 }
 
 #[cfg(test)]
@@ -526,6 +581,27 @@ mod tests {
         assert!(folder.path().join("port").exists());
         drop(server);
         assert!(!folder.path().join("port").exists());
+    }
+
+    #[test]
+    fn dropping_the_server_disconnects_events_even_with_an_open_client() {
+        let (folder, server, events) = start();
+        let (mut stream, nonce) = connect(folder.path());
+        stream.write_all(hello(&nonce).as_bytes()).unwrap();
+        let mut greeting = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut greeting)
+            .unwrap();
+        assert!(matches!(next(&events), ScriptEvent::Connected { .. }));
+
+        drop(server);
+
+        // The event channel disconnects immediately even though `stream` is still held open.
+        assert_eq!(
+            events.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(closed_within(&stream, Duration::from_secs(1)));
     }
 
     fn start_limited(
