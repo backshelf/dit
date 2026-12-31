@@ -133,6 +133,50 @@ impl Repo {
         self.replay_queue_unlocked(ctx, queue, None, &prep.target_file)
     }
 
+    /// Records, after `branch` was rebased onto `onto`, that the remote holds `onto` and everything before it, so the
+    /// next push sends the replayed commits alone. `onto` is a commit the remote has on `branch`: its remote ref.
+    ///
+    /// `onto`'s save also goes into the branch's log ahead of the replayed ones, where a pull would have put it. A
+    /// push takes a commit's saves to be those logged after its parent's, so without that entry the first replayed
+    /// commit would claim the whole log, whose older saves a cloned repo holds no content for.
+    pub fn rebased_onto_remote(
+        &self,
+        set_id: &str,
+        branch: &str,
+        onto: ObjectId,
+    ) -> Result<(), RepoError> {
+        let _lock = self.lock()?;
+        let onto_save = self.read_commit(&onto)?.save;
+        let mut replayed = HashSet::new();
+        let mut current = self.read_ref(set_id, branch)?;
+        while let Some(id) = current.filter(|id| *id != onto) {
+            let commit = self.read_commit(&id)?;
+            replayed.insert(commit.save);
+            current = commit.parent;
+        }
+        let mut log = self.log(set_id, branch)?;
+        if !log.contains(&onto_save) {
+            let at = log
+                .iter()
+                .position(|save| replayed.contains(save))
+                .unwrap_or(log.len());
+            log.insert(at, onto_save);
+            self.write_log(set_id, branch, &log)?;
+        }
+        if let Some(mut pushed) = self.pushed(set_id)?
+            && let Some(state) = pushed.branches.get_mut(branch)
+        {
+            state.commit = Some(onto);
+            state.lineage = Some(onto);
+            state.samples = state.samples.map(|_| onto);
+            if !state.saves.contains(&onto_save) {
+                state.saves.push(onto_save);
+            }
+            self.write_pushed_unlocked(set_id, &pushed)?;
+        }
+        Ok(())
+    }
+
     /// Records a user's `Ours`/`Theirs` pick for `conflict_key` in `.dit/REBASE_STATE`.
     pub fn rebase_pick(
         &self,

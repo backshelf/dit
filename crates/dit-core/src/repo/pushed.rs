@@ -115,7 +115,11 @@ impl Repo {
         self.write_pushed_unlocked(set_id, pushed)
     }
 
-    fn write_pushed_unlocked(&self, set_id: &str, pushed: &PushedSet) -> Result<(), RepoError> {
+    pub(super) fn write_pushed_unlocked(
+        &self,
+        set_id: &str,
+        pushed: &PushedSet,
+    ) -> Result<(), RepoError> {
         let text = serde_json::to_vec_pretty(pushed).map_err(json_error)?;
         atomic_write(&self.pushed_path(set_id)?, &text)
     }

@@ -1523,3 +1523,55 @@ fn fast_forward_merge_and_rebase_keep_saves_since_commit_zero() {
     );
     assert!(!repo.working_changed(&set, "rb").unwrap());
 }
+
+/// Two computers on one remote both committed. The second, a clone that holds no content for the older saves, replays
+/// its commit on the remote's and pushes.
+#[cfg(feature = "remote")]
+#[test]
+fn a_clone_rebased_onto_the_remote_pushes_its_own_commits_alone() {
+    use crate::remote::{FolderRemote, PushOptions, clone_from, fetch_from, push_to};
+
+    let (dir, first) = mock_repo();
+    let commit = |repo: &Repo, tracks: &[(&str, &str)], message: &str| {
+        let (set, id) = commit_file(
+            repo,
+            &main_file(repo),
+            "main",
+            &doc(tracks),
+            message,
+            CommitKind::User,
+        );
+        (set, id)
+    };
+    let remote = FolderRemote::init(&dir.path().join("hub.dit"), "mock-merge", None).unwrap();
+    let push = |repo: &Repo| push_to(repo, &remote, &PushOptions::default());
+    commit(&first, &[("drums", "v0"), ("bass", "v0")], "older");
+    let (set, _) = commit(&first, &[("drums", "v1"), ("bass", "v1")], "base");
+    push(&first).unwrap();
+
+    let copy = dir.path().join("Copy Project");
+    clone_from(&remote, &copy, &MOCK_MERGE_DAW, &mut |_| {}).unwrap();
+    let second = Repo::open(
+        &copy,
+        &crate::daw::Registry::new(vec![&MOCK_MERGE_DAW]).unwrap(),
+    )
+    .unwrap();
+    let (_, theirs) = commit(&first, &[("drums", "v2"), ("bass", "v1")], "drums");
+    push(&first).unwrap();
+    commit(&second, &[("drums", "v1"), ("bass", "v2")], "bass");
+    assert!(push(&second).is_err(), "not a fast-forward");
+
+    fetch_from(&second, &remote, Some(&set), &mut |_| {}).unwrap();
+    second.create_branch(&set, "hub", Some(&theirs)).unwrap();
+    let result = second.rebase(&set, "main", "hub", "Ada", not_open).unwrap();
+    let RebaseResult::Rebased { head, .. } = result else {
+        panic!("expected clean rebase, got {result:?}");
+    };
+    second.delete_branch(&set, "hub", true, |_| false).unwrap();
+    second.rebased_onto_remote(&set, "main", theirs).unwrap();
+
+    let report = push(&second).unwrap();
+    assert_eq!(report.branches[0].commits, 1);
+    assert_eq!(remote.read_ref(&set, "main").unwrap(), Some(head));
+    assert_eq!(second.read_commit(&head).unwrap().parent, Some(theirs));
+}
