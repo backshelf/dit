@@ -1,6 +1,6 @@
 {
   "name": "@backshelf/dit-wasm",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "Apache-2.0",
   "description": "WebAssembly host and object-pack helpers for dit",
   "homepage": "https://github.com/backshelf/dit#readme",

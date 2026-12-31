@@ -81,7 +81,7 @@ Remote hubs over the network must use `https://`. `dit` verifies TLS certificate
 Each tagged release attaches a prebuilt tarball (`dit-wasm-<version>.tgz`) containing `pkg/dit.wasm`, `src/wasm.ts`, and `src/test-pack.ts`:
 
 ```bash
-bun add https://github.com/backshelf/dit/releases/download/v0.1.0/dit-wasm-0.1.0.tgz
+bun add https://github.com/backshelf/dit/releases/download/v0.2.0/dit-wasm-0.2.0.tgz
 ```
 
 ### Build and test `@backshelf/dit-wasm`
