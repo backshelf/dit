@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 
 /** Changes with any export's name, signature or meaning. */
-export const ABI_VERSION = 4;
+export const ABI_VERSION = 5;
 
 /** Byte length of one pack record header: `[id 32][kind u8][payload len u32 LE]`. */
 export const PACK_HEADER_BYTES = 37;
@@ -170,6 +170,49 @@ export interface DeepDiffOptions {
   samplesReplaced?: string[];
 }
 
+/** One save's arrangement, matching `dit_core::Arrangement`. Times are absolute beats. */
+export interface Arrangement {
+  /** The end of the last arrangement clip; 0 with none. */
+  lengthBeats: number;
+  beatsPerBar: number;
+  timeSignature?: string;
+  /** As `SetMeta.tempo` writes it. */
+  tempo?: string;
+  /** The tempo is automated, so no exact duration follows from `tempo`. */
+  tempoChanges: boolean;
+  locators: ArrangementLocator[];
+  tracks: ArrangementTrack[];
+  /** Something was cut to fit the caps. `lengthBeats` still covers it. */
+  truncated: boolean;
+}
+
+export interface ArrangementLocator {
+  beat: number;
+  name: string;
+}
+
+export interface ArrangementTrack {
+  id?: number;
+  name: string;
+  kind: StructureTrack["kind"];
+  color?: string;
+  groupId?: number;
+  clips: ArrangementClip[];
+}
+
+export interface ArrangementClip {
+  start: number;
+  end: number;
+  name?: string;
+  color?: string;
+  muted?: boolean;
+}
+
+export interface ArrangementOptions {
+  /** The save's own meta: supplies the track names its stored leaves mask. */
+  meta?: SetMeta | null;
+}
+
 export type SampleKind = "project" | "outside" | "library";
 
 /** One sample a save references, matching `dit_core::SampleRef`. */
@@ -240,6 +283,14 @@ interface DitExports {
     toMetaLen: number,
     samplesReplaced: number,
     samplesReplacedLen: number,
+  ): number;
+  dit_arrangement(
+    daw: number,
+    pack: number,
+    packLen: number,
+    tree: number,
+    meta: number,
+    metaLen: number,
   ): number;
   dit_object_id(kind: number, body: number, len: number): number;
   dit_pack_new(): number;
@@ -430,6 +481,45 @@ export class Dit {
       ),
     );
     return JSON.parse(textDecoder.decode(bytes)) as DeepDiff;
+  }
+
+  /**
+   * Reads where one save's clips and locators sit on the timeline, from the
+   * same Text-leaf-only pack `deepDiff` takes. Without `options.meta`, masked
+   * track names come back empty.
+   */
+  arrangement(
+    daw: Daw,
+    pack: Uint8Array,
+    treeId: Uint8Array,
+    options?: ArrangementOptions,
+  ): Arrangement {
+    const index = this.dawIndex(daw);
+    if (treeId.byteLength !== ID_LEN) {
+      throw new RangeError(`object ids are ${ID_LEN} bytes`);
+    }
+    const metaBytes = options?.meta
+      ? textEncoder.encode(JSON.stringify(options.meta))
+      : EMPTY_BYTES;
+
+    const bytes = this.withBytes(pack, (packPtr) =>
+      this.withBytes(treeId, (treePtr) =>
+        this.withBytes(metaBytes, (metaPtr) =>
+          this.result(
+            this.exports.dit_arrangement(
+              index,
+              packPtr,
+              pack.byteLength,
+              treePtr,
+              metaPtr,
+              metaBytes.byteLength,
+            ),
+            "arrangement",
+          ),
+        ),
+      ),
+    );
+    return JSON.parse(textDecoder.decode(bytes)) as Arrangement;
   }
 
   /** Computes the 32-byte content-addressed object id (`SHA-256(kind ‖ body)`). */

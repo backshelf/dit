@@ -387,6 +387,18 @@ describe("Dit.deepDiff", () => {
   });
 });
 
+describe("Dit.arrangement", () => {
+  test("reads a save's clips through the module", () => {
+    const { pack, treeId } = buildPack([
+      '<Ableton><LiveSet><Tracks><MidiTrack Id="7"><DeviceChain><MainSequencer><ClipTimeable><ArrangerAutomation><Events><MidiClip Id="0" Time="4"><CurrentStart Value="4" /><CurrentEnd Value="12" /></MidiClip></Events></ArrangerAutomation></ClipTimeable></MainSequencer></DeviceChain></MidiTrack></Tracks></LiveSet></Ableton>',
+    ]);
+    const map = loadDit().arrangement("ableton", pack, treeId);
+    expect(map.lengthBeats).toBe(12);
+    expect(map.tracks[0]?.id).toBe(7);
+    expect(map.tracks[0]?.clips).toEqual([{ start: 4, end: 12 }]);
+  });
+});
+
 describe("Dit format codecs", () => {
   test("encodes and decodes pack headers, packs, trees, and chunked bodies", () => {
     const dit = loadDit();

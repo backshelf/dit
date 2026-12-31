@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::arrangement::Arrangement;
 use crate::deep_diff::DeepPartDiff;
 use crate::meta::{SampleRef, SetMeta};
 use crate::openset::{LogState, ScriptKit, TitleHint};
@@ -117,6 +118,11 @@ pub trait Daw: Send + Sync {
     /// left over belong to later leaves. Callers go through `unmask_tree`.
     fn unmask(&self, text: &[u8], side: &[String]) -> Result<(Vec<u8>, usize), DawError>;
     fn parse(&self, doc: &[u8]) -> Result<SetMeta, DawError>;
+    /// Where the set's clips and locators sit on its timeline, uncapped except for tracks. `doc` may be the
+    /// joined Text leaves of a stored save: masked, and with no Blob content.
+    fn arrangement(&self, _doc: &[u8]) -> Result<Arrangement, DawError> {
+        Err(DawError::Unsupported)
+    }
     /// Every sample the document references, once per distinct path, in
     /// document order and uncapped. `relative` is the project-relative path the
     /// set spells, unchecked; `object` and `size` are left `None`.

@@ -33,13 +33,13 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use dit_core::{
     Daw, DawError, LeafEntry, LeafKind, MaterialiseError, ObjectId, ObjectKind, PartEntry,
-    PartKind, Registry, SampleRef, SetMeta, StoreError, TreeObject, decode_chunked,
+    PartKind, Registry, SampleRef, SetMeta, StoreError, TreeObject, arrangement, decode_chunked,
     decode_pack_header_raw, decode_tree_text_leaf_ids, deep_diff, encode_chunked,
     encode_pack_header, encode_pack_record, encode_tree, materialise_xml, replaced_samples,
 };
 use pack::Pack;
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// The length of an object id.
 const ID_LEN: usize = 32;
@@ -368,6 +368,47 @@ pub unsafe extern "C" fn dit_deep_diff(
             samples_replaced,
         )?;
         serde_json::to_vec(&diff).map_err(|_| ErrorCode::Malformed)
+    };
+    publish(run())
+}
+
+/// Reads the `Arrangement` JSON of the save whose tree is at `tree`, from the
+/// same Text-leaf-only pack `dit_deep_diff` takes. `meta` is that save's
+/// `SetMeta` JSON, which supplies the track names the stored leaves mask; pass
+/// null with length 0 when absent. The result is a handle, or 0 with the reason
+/// in `dit_last_error`.
+///
+/// # Safety
+///
+/// Each non-null slice pointer is valid for reads of its accompanying byte
+/// length, and non-null `tree` for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dit_arrangement(
+    daw_index: u32,
+    pack: *const u8,
+    pack_len: usize,
+    tree: *const u8,
+    meta: *const u8,
+    meta_len: usize,
+) -> u32 {
+    let run = || {
+        let daw = daw(daw_index)?;
+        // SAFETY: the caller guarantees each non-null pointer addresses its declared length.
+        let (pack, tree, meta) = unsafe {
+            (
+                input(pack, pack_len)?,
+                object_id(tree)?,
+                input(meta, meta_len)?,
+            )
+        };
+        let meta: Option<SetMeta> = if meta.is_empty() {
+            None
+        } else {
+            serde_json::from_slice(meta).map_err(|_| ErrorCode::Malformed)?
+        };
+        let pack = Pack::parse(pack)?;
+        let arrangement = arrangement(&pack, daw, tree, meta.as_ref())?;
+        serde_json::to_vec(&arrangement).map_err(|_| ErrorCode::Malformed)
     };
     publish(run())
 }

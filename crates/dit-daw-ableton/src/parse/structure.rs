@@ -19,7 +19,7 @@ use super::palette::track_color;
 use super::{Path, Tag, Visitor};
 
 /// The tracks kept; a set with more is cut here and flagged `truncated`.
-const MAX_TRACKS: usize = 256;
+pub(super) const MAX_TRACKS: usize = 256;
 
 /// The devices kept per track, under the same rule.
 const MAX_DEVICES: usize = 64;

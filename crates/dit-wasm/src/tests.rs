@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use dit_core::{
-    Daw, DeepChangeStatus, DeepDiff, LeafKind, ObjectId, ObjectKind, ObjectRead, Repo, Save, Store,
-    read_tree_object,
+    Arrangement, Daw, DeepChangeStatus, DeepDiff, LeafKind, ObjectId, ObjectKind, ObjectRead, Repo,
+    Save, Store, read_tree_object,
 };
 use dit_daw_ableton::Ableton;
 
@@ -877,4 +877,53 @@ fn replaced_samples_export_matches_dit_core() {
         0
     );
     assert_eq!(dit_last_error(), ErrorCode::Malformed as u32);
+}
+
+#[test]
+fn arrangement_of_a_stored_save_names_masked_tracks_from_its_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("Map Project");
+    fs::create_dir(&project).unwrap();
+    let repo = Repo::init(&project, &Ableton).unwrap();
+    let set_path = project.join("Song.als");
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Ableton MajorVersion="5" MinorVersion="12.0_12100">
+  <LiveSet>
+    <Tracks>
+      <MidiTrack Id="1">
+        <Name><EffectiveName Value="Lead" /><UserName Value="" /></Name>
+        <DeviceChain>
+          <MainSequencer><ClipTimeable><ArrangerAutomation><Events>
+            <MidiClip Id="0" Time="4"><CurrentStart Value="4" /><CurrentEnd Value="12" /></MidiClip>
+          </Events></ArrangerAutomation></ClipTimeable></MainSequencer>
+          <Devices>
+            <PluginDevice Id="10"><ProcessorState>AABBCCDD00112233</ProcessorState></PluginDevice>
+          </Devices>
+        </DeviceChain>
+      </MidiTrack>
+    </Tracks>
+  </LiveSet>
+</Ableton>"#;
+    fs::write(&set_path, Ableton.encode(xml).unwrap()).unwrap();
+    let save = repo.record_save(&set_path).unwrap().unwrap();
+    let save = repo.read_save(&save).unwrap();
+    let pack = encode_pack(&text_only_records_of(repo.store(), &save));
+    let meta = serde_json::to_vec(&save.meta).unwrap();
+    let tree = save.tree.as_ref().unwrap();
+
+    // SAFETY: every pointer references a live slice of its declared length.
+    let handle = unsafe {
+        dit_arrangement(
+            ableton(),
+            pack.as_ptr(),
+            pack.len(),
+            tree.as_bytes().as_ptr(),
+            meta.as_ptr(),
+            meta.len(),
+        )
+    };
+    assert_ne!(handle, 0);
+    let map: Arrangement = serde_json::from_slice(&take(handle)).unwrap();
+    assert_eq!(map.tracks[0].name, "Lead");
+    assert_eq!(map.length_beats, 12.0);
 }

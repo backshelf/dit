@@ -5,8 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use dit_core::{
-    Backup, Daw, DawError, DeepPartDiff, LogState, MergeOutcome, PartDiff, PartDiffContext,
-    SampleRef, ScriptKit, SetMeta, StructureTrack, TitleHint, TrackKind, TrackPick, Tree,
+    Arrangement, Backup, Daw, DawError, DeepPartDiff, LogState, MergeOutcome, PartDiff,
+    PartDiffContext, SampleRef, ScriptKit, SetMeta, StructureTrack, TitleHint, TrackKind,
+    TrackPick, Tree,
 };
 
 mod backups;
@@ -179,6 +180,10 @@ impl Daw for Ableton {
 
     fn parse(&self, doc: &[u8]) -> Result<SetMeta, DawError> {
         parse::parse(doc)
+    }
+
+    fn arrangement(&self, doc: &[u8]) -> Result<Arrangement, DawError> {
+        parse::arrangement(doc)
     }
 
     fn sample_refs(&self, doc: &[u8]) -> Result<Vec<SampleRef>, DawError> {

@@ -1,10 +1,11 @@
 //! Reading a set's metadata (`SetMeta`) from its decoded XML, built on [`als::xml`] and [`als::schema`].
 
 use als::AlsError;
-use dit_core::{DawError, SetMeta};
+use dit_core::{Arrangement, DawError, SetMeta};
 
 pub(crate) use als::xml::{Path, Tag, Visitor, decode_entities};
 
+mod arrangement;
 mod devices;
 mod fields;
 pub(crate) mod palette;
@@ -25,6 +26,20 @@ pub(crate) fn parse(doc: &[u8]) -> Result<SetMeta, DawError> {
     samples.fill(&mut meta);
     structure.fill(&mut meta);
     Ok(meta)
+}
+
+pub(crate) fn arrangement(doc: &[u8]) -> Result<Arrangement, DawError> {
+    let mut fields = fields::Fields::default();
+    let mut structure = structure::Structure::default();
+    let mut timeline = arrangement::Timeline::default();
+    walk(doc, &mut [&mut fields, &mut structure, &mut timeline])?;
+
+    let mut meta = SetMeta::default();
+    fields.fill(&mut meta);
+    structure.fill(&mut meta);
+    // The diff's locator reader, so a map and a diff name the same sections.
+    let locators = crate::diff_detail::extract_locators(doc);
+    Ok(timeline.finish(meta, locators))
 }
 
 pub(crate) fn sample_refs(doc: &[u8]) -> Result<Vec<dit_core::SampleRef>, DawError> {

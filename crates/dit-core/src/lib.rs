@@ -1,5 +1,6 @@
 //! The DAW-agnostic core of dit: the object model, the repository, diffs and remotes.
 
+pub mod arrangement;
 mod atomic;
 pub mod daw;
 pub mod deep_diff;
@@ -23,6 +24,10 @@ pub mod repos;
 pub mod store;
 pub mod tree;
 
+pub use arrangement::{
+    Arrangement, ArrangementClip, ArrangementLocator, ArrangementTrack, MAX_ARRANGEMENT_CLIPS,
+    MAX_ARRANGEMENT_LOCATORS, MAX_ARRANGEMENT_NAME_CHARS, arrangement,
+};
 pub use daw::{
     Backup, Daw, DawError, PartDiff, PartDiffContext, Registry, RegistryError, mask_tree,
     unmask_tree,
